@@ -30,7 +30,6 @@ from .sensor_entities import (
 from .client_runtime import (
     CLIENT_DIAGNOSTIC_FIELDS,
     CLIENT_DISCOVERY_TIMEOUT_SECONDS,
-    CLIENT_POINT_SCAN_LIMIT,
     CLIENT_REDISCOVERY_INTERVAL,
     HUB_DIAGNOSTIC_FIELDS,
     HUB_DIAGNOSTIC_SCAN_INTERVAL,
@@ -206,7 +205,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
         existing_point_keys = set(point_cache.keys()) if only_new else set()
 
         try:
-            object_list = await _read_client_object_list(app, address, instance)
+            object_list, object_list_complete = await _read_client_object_list(
+                app, address, instance
+            )
         except asyncio.CancelledError:
             raise
         except BaseException:
@@ -249,8 +250,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
 
         # Objects the device no longer lists: flag them so their entities stop
         # subscribing and bacnet_hub.remove_missing_points can drop them. A
-        # truncated object list (scan limit) proves nothing, so skip then.
-        if len(object_list) < CLIENT_POINT_SCAN_LIMIT:
+        # list cut at the scan limit proves nothing, so skip then.
+        if object_list_complete:
             missing_payload: dict[str, dict[str, Any]] = {}
             for point_key, raw_point in point_cache.items():
                 if point_key in listed_point_keys or (raw_point or {}).get(POINT_MISSING_KEY):

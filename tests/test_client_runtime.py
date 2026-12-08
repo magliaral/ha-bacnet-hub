@@ -498,11 +498,12 @@ async def test_object_list_keeps_supported_point_objects_in_order() -> None:
 
     result = await _read_client_object_list(device, ADDRESS, 1031010)
 
-    assert result == [
+    assert result.points == [
         ("analog-input", 0),
         ("binary-output", 3),
         ("multi-state-value", 2),
     ]
+    assert result.complete is True
     assert device.targets == {"device,1031010"}
 
 
@@ -513,8 +514,24 @@ async def test_object_list_is_capped_at_the_point_scan_limit() -> None:
 
     result = await _read_client_object_list(device, ADDRESS, 7)
 
-    assert len(result) == CLIENT_POINT_SCAN_LIMIT
-    assert result[-1] == ("analog-input", CLIENT_POINT_SCAN_LIMIT - 1)
+    assert len(result.points) == CLIENT_POINT_SCAN_LIMIT
+    assert result.points[-1] == ("analog-input", CLIENT_POINT_SCAN_LIMIT - 1)
+    assert result.complete is False
+
+
+async def test_object_list_cut_at_the_limit_is_incomplete_even_with_few_points() -> None:
+    """Completeness depends on the device's whole list, not on how many point
+    objects the first entries hold: a long list whose first entries are other
+    objects is still cut, so missing points must not be flagged."""
+    device = FakeObjectListDevice(
+        [f"trend-log,{index}" for index in range(100)]
+        + [f"analog-input,{index}" for index in range(100)]
+    )
+
+    result = await _read_client_object_list(device, ADDRESS, 7)
+
+    assert len(result.points) == CLIENT_POINT_SCAN_LIMIT - 100
+    assert result.complete is False
 
 
 async def test_object_list_read_failure_is_raised_instead_of_a_partial_list() -> None:
@@ -547,7 +564,8 @@ async def test_object_list_refused_as_a_whole_is_read_element_by_element(refusal
 
     result = await _read_client_object_list(device, ADDRESS, 7)
 
-    assert result == [("analog-input", 0), ("binary-output", 3)]
+    assert result.points == [("analog-input", 0), ("binary-output", 3)]
+    assert result.complete is True
     assert device.element_reads == [0, 1, 2, 3]
 
 
@@ -561,7 +579,8 @@ async def test_object_list_element_fallback_stops_at_the_point_scan_limit() -> N
 
     result = await _read_client_object_list(device, ADDRESS, 7)
 
-    assert len(result) == CLIENT_POINT_SCAN_LIMIT
+    assert len(result.points) == CLIENT_POINT_SCAN_LIMIT
+    assert result.complete is False
     assert device.element_reads == list(range(CLIENT_POINT_SCAN_LIMIT + 1))
 
 

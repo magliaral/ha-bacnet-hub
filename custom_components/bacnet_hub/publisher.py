@@ -493,6 +493,9 @@ class BacnetPublisher:
             mapping = self.map_by_source.get(source_key)
             if not mapping:
                 continue
+            # without a state the name would fall back to the entity ID
+            if self.hass.states.get(str(mapping.get("entity_id") or "")) is None:
+                continue
 
             new_friendly = mapping_friendly_name(self.hass, mapping)
             current_desc = getattr(obj, "description", None)
