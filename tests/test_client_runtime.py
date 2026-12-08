@@ -438,28 +438,47 @@ class FakeObjectListDevice:
     """Serves a device's object list through both bacpypes3 client calls,
     element-wise ``read_property(..., "objectList", array_index=n)`` and
     ``read_object_list()``. ``fail_index`` (1-based) is an element the device
-    does not deliver; bacpypes3's read_object_list raises in that case."""
+    does not deliver, which bacpypes3's read_object_list raises;
+    ``whole_list_error`` is how the device refuses the whole array;
+    ``returned_error_index`` is an element whose read returns an error object
+    instead of raising it."""
 
-    def __init__(self, objects: list[str], fail_index: int | None = None) -> None:
+    def __init__(
+        self,
+        objects: list[str],
+        fail_index: int | None = None,
+        whole_list_error: BaseException | None = None,
+        returned_error_index: int | None = None,
+    ) -> None:
         self.objects = [ObjectIdentifier(item) for item in objects]
         self.fail_index = fail_index
+        self.whole_list_error = whole_list_error
+        self.returned_error_index = returned_error_index
         self.targets: set[str] = set()
+        self.element_reads: list[int] = []
 
     async def read_property(
         self, address: str, objid: Any, prop: str, array_index: int | None = None
     ) -> Any:
         assert prop == "objectList"
         self.targets.add(str(objid))
+        self.element_reads.append(array_index)
         if array_index == 0:
             return len(self.objects)
         if array_index == self.fail_index:
             raise TimeoutError
+        if array_index == self.returned_error_index:
+            from bacpypes3.apdu import Error
+
+            return Error(service_choice=12, errorClass="property", errorCode="readAccessDenied")
         return self.objects[array_index - 1]
 
     async def read_object_list(
         self, address: str, device_identifier: Any, *, concurrency: int = 4
     ) -> list[Any]:
         self.targets.add(str(device_identifier))
+        if self.whole_list_error is not None:
+            raise self.whole_list_error
         if self.fail_index is not None:
             raise TimeoutError
         return list(self.objects)
@@ -506,4 +525,80 @@ async def test_object_list_read_failure_is_raised_instead_of_a_partial_list() ->
     )
 
     with pytest.raises(TimeoutError):
+        await _read_client_object_list(device, ADDRESS, 7)
+
+
+def _whole_list_refusals() -> list[Any]:
+    from bacpypes3.apdu import Error, RejectPDU, RejectReason
+
+    return [
+        Error(service_choice=12, errorClass="property", errorCode="readAccessDenied"),
+        RejectPDU(reason=RejectReason.unrecognizedService),
+    ]
+
+
+@pytest.mark.parametrize("refusal", _whole_list_refusals(), ids=["error", "reject"])
+async def test_object_list_refused_as_a_whole_is_read_element_by_element(refusal: Any) -> None:
+    """Some devices answer a whole-array read with an Error or Reject, where
+    bacpypes3 only falls back for the Abort reasons the standard prescribes."""
+    device = FakeObjectListDevice(
+        ["device,7", "analog-input,0", "binary-output,3"], whole_list_error=refusal
+    )
+
+    result = await _read_client_object_list(device, ADDRESS, 7)
+
+    assert result == [("analog-input", 0), ("binary-output", 3)]
+    assert device.element_reads == [0, 1, 2, 3]
+
+
+async def test_object_list_element_fallback_stops_at_the_point_scan_limit() -> None:
+    from bacpypes3.apdu import Error
+
+    device = FakeObjectListDevice(
+        [f"analog-input,{index}" for index in range(CLIENT_POINT_SCAN_LIMIT + 7)],
+        whole_list_error=Error(service_choice=12, errorClass="property", errorCode="readAccessDenied"),
+    )
+
+    result = await _read_client_object_list(device, ADDRESS, 7)
+
+    assert len(result) == CLIENT_POINT_SCAN_LIMIT
+    assert device.element_reads == list(range(CLIENT_POINT_SCAN_LIMIT + 1))
+
+
+async def test_object_list_abort_is_raised_without_element_reads() -> None:
+    """An Abort such as no-response means the device is not answering."""
+    from bacpypes3.apdu import AbortPDU, AbortReason
+
+    device = FakeObjectListDevice(
+        ["analog-input,0"], whole_list_error=AbortPDU(reason=AbortReason.noResponse)
+    )
+
+    with pytest.raises(AbortPDU):
+        await _read_client_object_list(device, ADDRESS, 7)
+    assert device.element_reads == []
+
+
+async def test_object_list_element_fallback_raises_instead_of_a_partial_list() -> None:
+    from bacpypes3.apdu import Error
+
+    device = FakeObjectListDevice(
+        ["analog-input,0", "analog-input,1", "analog-input,2"],
+        fail_index=2,
+        whole_list_error=Error(service_choice=12, errorClass="property", errorCode="readAccessDenied"),
+    )
+
+    with pytest.raises(TimeoutError):
+        await _read_client_object_list(device, ADDRESS, 7)
+
+
+async def test_object_list_element_returned_as_error_is_raised() -> None:
+    from bacpypes3.apdu import Error, ErrorRejectAbortNack
+
+    device = FakeObjectListDevice(
+        ["analog-input,0", "analog-input,1", "analog-input,2"],
+        whole_list_error=Error(service_choice=12, errorClass="property", errorCode="readAccessDenied"),
+        returned_error_index=2,
+    )
+
+    with pytest.raises(ErrorRejectAbortNack):
         await _read_client_object_list(device, ADDRESS, 7)

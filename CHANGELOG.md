@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- A device that refuses to send its whole object list with an Error or a
+  Reject (instead of the Abort the standard prescribes when it cannot send
+  it in one piece) got no points imported since 2.4.5. The hub now reads
+  the list element by element in that case, up to the first 128 entries, as
+  2.4.1 did.
+
 ## [2.4.5] - 2026-12-08
 
 ### Changed

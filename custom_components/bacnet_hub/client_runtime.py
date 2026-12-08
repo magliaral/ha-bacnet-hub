@@ -8,6 +8,7 @@ from datetime import timedelta
 from typing import Any, Callable, Dict
 
 from bacpypes3.apdu import (
+    AbortPDU,
     ErrorRejectAbortNack,
     SubscribeCOVPropertyRequest,
     SubscribeCOVRequest,
@@ -1557,6 +1558,27 @@ async def _async_refresh_cov_subscription(context: Any) -> None:
         await property_subscription.refresh_subscription()
 
 
+async def _read_object_list_elements(app: Any, address: str, device_obj: str) -> list[Any]:
+    """The first CLIENT_POINT_SCAN_LIMIT object-list entries, one read each.
+
+    Any element that cannot be read is raised instead of being skipped.
+    """
+
+    async def _element(index: int) -> Any:
+        value = await _read_remote_property(
+            app, address, device_obj, "objectList", array_index=index
+        )
+        # bacpypes3's read_property may return an Error/Reject/Abort
+        if isinstance(value, ErrorRejectAbortNack):
+            raise value
+        return value
+
+    length = _to_int(await _element(0))
+    if length is None or length < 0:
+        raise ValueError(f"{device_obj} reports no object-list length")
+    return [await _element(index) for index in range(1, min(length, CLIENT_POINT_SCAN_LIMIT) + 1)]
+
+
 async def _read_client_object_list(
     app: Any,
     address: str,
@@ -1568,10 +1590,30 @@ async def _read_client_object_list(
     A failed read is raised: the importer treats the returned list as
     complete and flags imported points that are not in it as missing.
     """
-    raw_list = await asyncio.wait_for(
-        app.read_object_list(address, f"device,{int(client_instance)}"),
-        timeout=CLIENT_OBJECTLIST_TIMEOUT_SECONDS,
-    )
+    device_obj = f"device,{int(client_instance)}"
+    try:
+        raw_list = await asyncio.wait_for(
+            app.read_object_list(address, device_obj),
+            timeout=CLIENT_OBJECTLIST_TIMEOUT_SECONDS,
+        )
+    except ErrorRejectAbortNack as err:
+        # bacpypes3 falls back to element reads only for the Abort reasons
+        # the standard prescribes (segmentation not supported, buffer
+        # overflow). Some devices refuse the whole array with an Error or a
+        # Reject instead; an Abort such as no-response means the device is
+        # not answering at all, so it is raised.
+        if isinstance(err, AbortPDU):
+            raise
+        _LOGGER.debug(
+            "Object list of %s (%s) refused as a whole (%s); reading it element by element",
+            device_obj,
+            address,
+            err,
+        )
+        raw_list = await asyncio.wait_for(
+            _read_object_list_elements(app, address, device_obj),
+            timeout=CLIENT_OBJECTLIST_TIMEOUT_SECONDS,
+        )
     object_list: list[tuple[str, int]] = []
     for item in list(raw_list)[:CLIENT_POINT_SCAN_LIMIT]:
         parsed = _parse_object_list_item(item)
