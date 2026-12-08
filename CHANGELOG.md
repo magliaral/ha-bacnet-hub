@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [2.4.6] - 2026-12-08
+
 ### Fixed
 
 - A device that refuses to send its whole object list with an Error or a
@@ -313,7 +315,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 Releases before 2.0.0 are documented in the GitHub releases.
 
-[Unreleased]: https://github.com/magliaral/ha-bacnet-hub/compare/v2.4.5...HEAD
+[Unreleased]: https://github.com/magliaral/ha-bacnet-hub/compare/v2.4.6...HEAD
+[2.4.6]: https://github.com/magliaral/ha-bacnet-hub/compare/v2.4.5...v2.4.6
 [2.4.5]: https://github.com/magliaral/ha-bacnet-hub/compare/v2.4.1...v2.4.5
 [2.4.1]: https://github.com/magliaral/ha-bacnet-hub/compare/v2.3.1...v2.4.1
 [2.3.1]: https://github.com/magliaral/ha-bacnet-hub/compare/v2.3.0...v2.3.1
