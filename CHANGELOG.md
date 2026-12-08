@@ -6,6 +6,32 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- bacpypes3 is pinned to 0.1.1 (was 0.0.108). It now decodes a device's
+  Error answer to SubscribeCOVProperty and a few other confirmed services
+  itself (JoelBender/BACpypes3#134), so the hub no longer registers its own
+  Error types for them; an answer that still cannot be decoded now reaches the
+  waiting request as an error instead of leaving it open. The 10-second limit
+  per COV request stays for devices that do not answer at all.
+- The hub's BACnet device reports protocol revision 31 (was 22) and lists the
+  object types and services it actually supports; 0.0.108 left the object
+  types empty, listed some services the hub does not offer and left out
+  Who-Is and I-Am. BACnet clients that keep a copy of the device description
+  may need to read it again.
+- Client points are now really read with ReadPropertyMultiple, one request
+  per point instead of one per property; with 0.0.108 the hub's request was
+  rejected before it was sent. Devices without ReadPropertyMultiple are still
+  read property by property.
+- COV notifications for BACnet writes to published objects come from
+  bacpypes3 itself now; the hub no longer sets the value back and forth to
+  trigger them.
+- Some BACnet unit names follow the standard now, for example `kelvin`
+  instead of `degrees-kelvin`, `kiloohms` instead of `kilohms` and
+  `microsiemens` instead of `micro-siemens`; imported points with such units
+  show the new name. Entities published with the unit `K` get the BACnet unit
+  kelvin, which 0.0.108 had no name for.
+
 ## [2.4.1] - 2026-09-26
 
 ### Changed

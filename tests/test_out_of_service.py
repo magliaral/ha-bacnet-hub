@@ -160,7 +160,7 @@ async def test_set_point_out_of_service_writes_boolean_without_priority() -> Non
     assert kwargs == {}
     assert updates == {"status_flags": ["out-of-service"], "present_value": 21.5}
     # The read-back covers statusFlags and presentValue only.
-    assert app.rpm_calls[0][1:] == ("analog-input,1", ["statusFlags", "presentValue"])
+    assert app.rpm_calls[0][1:] == (["analog-input,1", ["statusFlags", "presentValue"]],)
 
 
 # --- entity + service --------------------------------------------------------------

@@ -311,14 +311,12 @@ class HubApp(
 
     async def do_WritePropertyRequest(self, apdu: WritePropertyRequest):
         """
-        1) Read old value BEFORE super() call
-        2) Standard handling via superclass: writes to local object
-        3) Manually trigger COV via re-assignment with NEW value (bacpypes3 mechanism)
-        4) If presentValue was affected: forward to Publisher (BACnet -> HA),
+        1) Deny presentValue writes to read-only mappings before the object changes
+        2) Standard handling via superclass: writes the local object; bacpypes3
+           passes the change to its COV detection, which notifies subscribers
+        3) If presentValue was affected: forward to Publisher (BACnet -> HA),
            unless it was an echo from HA (Echo-Guard)
         """
-        # CRITICAL: Read old value BEFORE super() changes it
-        old_value = None
         obj = None
         mapping = None
         oid = None
@@ -327,16 +325,12 @@ class HubApp(
             PropertyIdentifier.presentValue,
         )
         try:
-            if is_present_value:
-                if self.publisher:
-                    oid = apdu.objectIdentifier
-                    obj = self.publisher.by_oid.get(oid)
-                    mapping = self.publisher.map_by_oid.get(oid)
-                    if obj:
-                        old_value = getattr(obj, "presentValue", None)
-                        _LOGGER.debug("WriteProperty BEFORE super(): %r old_value=%r", oid, old_value)
+            if is_present_value and self.publisher:
+                oid = apdu.objectIdentifier
+                obj = self.publisher.by_oid.get(oid)
+                mapping = self.publisher.map_by_oid.get(oid)
         except Exception:
-            pass  # Continue even if old value read fails
+            pass  # Continue even if the mapping lookup fails
 
         # Enforce read-only mappings before local PV mutation/COV.
         if is_present_value and self.publisher and mapping:
@@ -372,27 +366,8 @@ class HubApp(
                 _LOGGER.debug("WriteProperty: Echo-Guard active for %r, skipping", oid)
                 return
 
-            # Read NEW value AFTER super() wrote it
             new_value = getattr(obj, "presentValue", None)
-            _LOGGER.debug("WriteProperty AFTER super(): %r old=%r new=%r",
-                         oid, old_value, new_value)
-
-            # Trigger COV by creating a REAL change that bacpypes3 will detect
-            # Strategy: Set to OLD value, then to NEW value (creates detectable change)
-            try:
-                if old_value is not None and old_value != new_value:
-                    # First set back to old value (creates change: new→old)
-                    obj.presentValue = old_value
-                    _LOGGER.debug("BACnet->BACnet COV-Trigger step 1: %r PV=%r -> %r",
-                                 oid, new_value, old_value)
-
-                # Then set to new value (creates change: old→new, triggers COV!)
-                obj.presentValue = new_value
-                _LOGGER.debug("BACnet->BACnet COV-Trigger step 2: %r PV=%r -> %r (COV sent)",
-                             oid, old_value if old_value != new_value else new_value, new_value)
-            except Exception as e:
-                _LOGGER.error("Failed to trigger COV for %r: %s", oid, e, exc_info=True)
-                raise
+            _LOGGER.debug("WriteProperty AFTER super(): %r new=%r", oid, new_value)
 
             mapping = self.publisher.map_by_oid.get(oid)
             if not mapping:

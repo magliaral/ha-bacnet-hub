@@ -1,9 +1,11 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Callable
 
 import pytest
-from bacpypes3.primitivedata import Null
+from bacpypes3.basetypes import PropertyIdentifier
+from bacpypes3.constructeddata import Any as BacAny
+from bacpypes3.primitivedata import Null, ObjectIdentifier, Real
 
 from custom_components.bacnet_hub.client_runtime import (
     DEFAULT_WRITE_PRIORITY,
@@ -16,6 +18,7 @@ from custom_components.bacnet_hub.client_runtime import (
     _point_is_writable,
     _point_platform,
     _point_unique_id,
+    _read_remote_properties,
     _read_remote_property,
     _write_client_point_present_value,
 )
@@ -299,3 +302,100 @@ def test_client_device_info_legacy_core_uses_via_device(monkeypatch: pytest.Monk
     info = rt._client_device_info(hass, "entry-4", "client-1", 3)
     assert info["via_device"] == ("bacnet_hub", "entry-4")
     assert "via_device_id" not in info
+
+
+# --- reads through bacpypes3's own client code --------------------------------
+
+ADDRESS = "192.168.1.10"
+AI = "analog-input,0"
+
+
+def _stack_app(answer: Callable[[Any], Any]) -> tuple[Any, list[Any]]:
+    """A bacpypes3 Application without the network stack. Argument parsing,
+    request building and response decoding are bacpypes3's own; ``answer``
+    plays the device and every request that would go on the wire is kept."""
+    from bacpypes3.app import Application
+    from bacpypes3.vendor import get_vendor_info
+
+    app = Application.__new__(Application)
+    sent: list[Any] = []
+
+    async def _get_vendor_info(device_address: Any = None) -> Any:
+        return get_vendor_info(0)
+
+    async def _request(apdu: Any) -> Any:
+        sent.append(apdu)
+        return answer(apdu)
+
+    app.get_vendor_info = _get_vendor_info
+    app.request = _request
+    return app, sent
+
+
+def _analog_input_device(apdu: Any) -> Any:
+    """presentValue is 21.5, units are unknown to the device."""
+    from bacpypes3.apdu import (
+        Error,
+        ReadPropertyACK,
+        ReadPropertyMultipleACK,
+        ReadPropertyMultipleRequest,
+        ReadPropertyRequest,
+    )
+    from bacpypes3.basetypes import (
+        ErrorType,
+        ReadAccessResult,
+        ReadAccessResultElement,
+        ReadAccessResultElementChoice,
+    )
+
+    if isinstance(apdu, ReadPropertyMultipleRequest):
+        return ReadPropertyMultipleACK(
+            listOfReadAccessResults=[
+                ReadAccessResult(
+                    objectIdentifier=ObjectIdentifier(AI),
+                    listOfResults=[
+                        ReadAccessResultElement(
+                            propertyIdentifier="presentValue",
+                            readResult=ReadAccessResultElementChoice(
+                                propertyValue=BacAny(Real(21.5))
+                            ),
+                        ),
+                        ReadAccessResultElement(
+                            propertyIdentifier="units",
+                            readResult=ReadAccessResultElementChoice(
+                                propertyAccessError=ErrorType(
+                                    errorClass="property", errorCode="unknownProperty"
+                                )
+                            ),
+                        ),
+                    ],
+                )
+            ]
+        )
+    if isinstance(apdu, ReadPropertyRequest):
+        if apdu.propertyIdentifier == PropertyIdentifier.presentValue:
+            return ReadPropertyACK(
+                objectIdentifier=apdu.objectIdentifier,
+                propertyIdentifier=apdu.propertyIdentifier,
+                propertyValue=BacAny(Real(21.5)),
+            )
+        raise Error(service_choice=12, errorClass="property", errorCode="unknownProperty")
+    raise AssertionError(f"unexpected request: {apdu!r}")
+
+
+async def test_read_remote_properties_returns_device_values() -> None:
+    app, _ = _stack_app(_analog_input_device)
+
+    values = await _read_remote_properties(app, ADDRESS, AI, ["presentValue", "units"])
+
+    assert set(values) == {"presentValue", "units"}
+    assert float(values["presentValue"]) == pytest.approx(21.5)
+    assert values["units"] is None
+
+
+async def test_read_remote_properties_uses_one_read_property_multiple() -> None:
+    app, sent = _stack_app(_analog_input_device)
+
+    await _read_remote_properties(app, ADDRESS, AI, ["presentValue", "units"])
+
+    assert [type(apdu).__name__ for apdu in sent] == ["ReadPropertyMultipleRequest"]
