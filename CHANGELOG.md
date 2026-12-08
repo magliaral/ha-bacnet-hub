@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [2.4.8] - 2026-12-08
+
 ### Fixed
 
 - On a device with more than 128 objects, imported points could be flagged
@@ -329,7 +331,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 Releases before 2.0.0 are documented in the GitHub releases.
 
-[Unreleased]: https://github.com/magliaral/ha-bacnet-hub/compare/v2.4.6...HEAD
+[Unreleased]: https://github.com/magliaral/ha-bacnet-hub/compare/v2.4.8...HEAD
+[2.4.8]: https://github.com/magliaral/ha-bacnet-hub/compare/v2.4.6...v2.4.8
 [2.4.6]: https://github.com/magliaral/ha-bacnet-hub/compare/v2.4.5...v2.4.6
 [2.4.5]: https://github.com/magliaral/ha-bacnet-hub/compare/v2.4.1...v2.4.5
 [2.4.1]: https://github.com/magliaral/ha-bacnet-hub/compare/v2.3.1...v2.4.1
