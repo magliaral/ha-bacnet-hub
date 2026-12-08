@@ -8,6 +8,7 @@ from bacpypes3.constructeddata import Any as BacAny
 from bacpypes3.primitivedata import Null, ObjectIdentifier, Real
 
 from custom_components.bacnet_hub.client_runtime import (
+    CLIENT_POINT_SCAN_LIMIT,
     DEFAULT_WRITE_PRIORITY,
     WRITE_PRIORITY_OPTIONS,
     _normalize_priority_array,
@@ -18,6 +19,7 @@ from custom_components.bacnet_hub.client_runtime import (
     _point_is_writable,
     _point_platform,
     _point_unique_id,
+    _read_client_object_list,
     _read_remote_properties,
     _read_remote_property,
     _write_client_point_present_value,
@@ -399,3 +401,78 @@ async def test_read_remote_properties_uses_one_read_property_multiple() -> None:
     await _read_remote_properties(app, ADDRESS, AI, ["presentValue", "units"])
 
     assert [type(apdu).__name__ for apdu in sent] == ["ReadPropertyMultipleRequest"]
+
+
+class FakeObjectListDevice:
+    """Serves a device's object list through both bacpypes3 client calls,
+    element-wise ``read_property(..., "objectList", array_index=n)`` and
+    ``read_object_list()``. ``fail_index`` (1-based) is an element the device
+    does not deliver; bacpypes3's read_object_list raises in that case."""
+
+    def __init__(self, objects: list[str], fail_index: int | None = None) -> None:
+        self.objects = [ObjectIdentifier(item) for item in objects]
+        self.fail_index = fail_index
+        self.targets: set[str] = set()
+
+    async def read_property(
+        self, address: str, objid: Any, prop: str, array_index: int | None = None
+    ) -> Any:
+        assert prop == "objectList"
+        self.targets.add(str(objid))
+        if array_index == 0:
+            return len(self.objects)
+        if array_index == self.fail_index:
+            raise TimeoutError
+        return self.objects[array_index - 1]
+
+    async def read_object_list(
+        self, address: str, device_identifier: Any, *, concurrency: int = 4
+    ) -> list[Any]:
+        self.targets.add(str(device_identifier))
+        if self.fail_index is not None:
+            raise TimeoutError
+        return list(self.objects)
+
+
+async def test_object_list_keeps_supported_point_objects_in_order() -> None:
+    device = FakeObjectListDevice(
+        [
+            "device,1031010",
+            "analog-input,0",
+            "network-port,1",
+            "binary-output,3",
+            "trend-log,1",
+            "multi-state-value,2",
+        ]
+    )
+
+    result = await _read_client_object_list(device, ADDRESS, 1031010)
+
+    assert result == [
+        ("analog-input", 0),
+        ("binary-output", 3),
+        ("multi-state-value", 2),
+    ]
+    assert device.targets == {"device,1031010"}
+
+
+async def test_object_list_is_capped_at_the_point_scan_limit() -> None:
+    device = FakeObjectListDevice(
+        [f"analog-input,{index}" for index in range(CLIENT_POINT_SCAN_LIMIT + 5)]
+    )
+
+    result = await _read_client_object_list(device, ADDRESS, 7)
+
+    assert len(result) == CLIENT_POINT_SCAN_LIMIT
+    assert result[-1] == ("analog-input", CLIENT_POINT_SCAN_LIMIT - 1)
+
+
+async def test_object_list_read_failure_is_raised_instead_of_a_partial_list() -> None:
+    """A partial list makes the point import flag the entries it lacks as
+    removed from the device."""
+    device = FakeObjectListDevice(
+        ["analog-input,0", "analog-input,1", "analog-input,2"], fail_index=2
+    )
+
+    with pytest.raises(TimeoutError):
+        await _read_client_object_list(device, ADDRESS, 7)

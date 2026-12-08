@@ -23,6 +23,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   per point instead of one per property; with 0.0.108 the hub's request was
   rejected before it was sent. Devices without ReadPropertyMultiple are still
   read property by property.
+- A device's object list is read in one request; bacpypes3 reads it element
+  by element only when the device cannot send it in one piece. As before,
+  points are imported from the first 128 entries.
 - COV notifications for BACnet writes to published objects come from
   bacpypes3 itself now; the hub no longer sets the value back and forth to
   trigger them.
@@ -31,6 +34,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `microsiemens` instead of `micro-siemens`; imported points with such units
   show the new name. Entities published with the unit `K` get the BACnet unit
   kelvin, which 0.0.108 had no name for.
+
+### Fixed
+
+- A single object-list entry that could not be read during a rescan made the
+  point import treat the shortened list as complete and flag the point as
+  missing. A failed read now leaves the imported points untouched and
+  requests another rescan of the device.
 
 ## [2.4.1] - 2026-09-26
 

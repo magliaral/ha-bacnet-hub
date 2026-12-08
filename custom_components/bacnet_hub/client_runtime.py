@@ -54,7 +54,12 @@ CLIENT_DISCOVERY_TIMEOUT_SECONDS = 3.0
 CLIENT_READ_TIMEOUT_SECONDS = 2.5
 CLIENT_OBJECTLIST_SCAN_LIMIT = 16
 CLIENT_OBJECTLIST_READ_TIMEOUT_SECONDS = 0.6
+# Upper bound for reading a device's whole object list for the point import.
+# bacpypes3 reads the array in one request and falls back to reading the
+# elements (four at a time) when the device cannot segment the answer.
+CLIENT_OBJECTLIST_TIMEOUT_SECONDS = 30.0
 CLIENT_POINT_REFRESH_TIMEOUT_SECONDS = 6.0
+# Only the first entries of a device's object list are imported as points.
 CLIENT_POINT_SCAN_LIMIT = 128
 CLIENT_REDISCOVERY_INTERVAL = timedelta(minutes=15)
 CLIENT_REFRESH_MIN_SECONDS = 55.0
@@ -1553,40 +1558,18 @@ async def _read_client_object_list(
     address: str,
     client_instance: int,
 ) -> list[tuple[str, int]]:
-    device_obj = f"device,{int(client_instance)}"
-    object_list: list[tuple[str, int]] = []
-    try:
-        list_len = _to_int(
-            await _read_remote_property(
-                app,
-                address,
-                device_obj,
-                "objectList",
-                array_index=0,
-                timeout=CLIENT_OBJECTLIST_READ_TIMEOUT_SECONDS,
-            )
-        )
-    except asyncio.CancelledError:
-        raise
-    except BaseException:
-        list_len = None
-    if not list_len or list_len <= 0:
-        return object_list
+    """Supported point objects among the first CLIENT_POINT_SCAN_LIMIT entries
+    of a device's object list, in device order.
 
-    for idx in range(1, min(list_len, CLIENT_POINT_SCAN_LIMIT) + 1):
-        try:
-            item = await _read_remote_property(
-                app,
-                address,
-                device_obj,
-                "objectList",
-                array_index=idx,
-                timeout=CLIENT_OBJECTLIST_READ_TIMEOUT_SECONDS,
-            )
-        except asyncio.CancelledError:
-            raise
-        except BaseException:
-            continue
+    A failed read is raised: the importer treats the returned list as
+    complete and flags imported points that are not in it as missing.
+    """
+    raw_list = await asyncio.wait_for(
+        app.read_object_list(address, f"device,{int(client_instance)}"),
+        timeout=CLIENT_OBJECTLIST_TIMEOUT_SECONDS,
+    )
+    object_list: list[tuple[str, int]] = []
+    for item in list(raw_list)[:CLIENT_POINT_SCAN_LIMIT]:
         parsed = _parse_object_list_item(item)
         if parsed is None:
             continue
