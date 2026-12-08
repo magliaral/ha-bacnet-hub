@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- On a device with more than 128 objects, imported points could be flagged
+  as missing when they moved beyond the first 128 entries of its object
+  list: the check for a cut list counted only the point objects among those
+  entries. It now uses the length of the device's whole object list.
+
 ## [2.4.6] - 2026-12-08
 
 ### Fixed

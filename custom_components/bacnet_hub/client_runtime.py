@@ -5,7 +5,7 @@ import logging
 import re
 import time
 from datetime import timedelta
-from typing import Any, Callable, Dict
+from typing import Any, Callable, Dict, NamedTuple
 
 from bacpypes3.apdu import (
     AbortPDU,
@@ -1558,8 +1558,11 @@ async def _async_refresh_cov_subscription(context: Any) -> None:
         await property_subscription.refresh_subscription()
 
 
-async def _read_object_list_elements(app: Any, address: str, device_obj: str) -> list[Any]:
-    """The first CLIENT_POINT_SCAN_LIMIT object-list entries, one read each.
+async def _read_object_list_elements(
+    app: Any, address: str, device_obj: str
+) -> tuple[list[Any], int]:
+    """The first CLIENT_POINT_SCAN_LIMIT object-list entries, one read each,
+    and the length of the whole list.
 
     Any element that cannot be read is raised instead of being skipped.
     """
@@ -1576,26 +1579,39 @@ async def _read_object_list_elements(app: Any, address: str, device_obj: str) ->
     length = _to_int(await _element(0))
     if length is None or length < 0:
         raise ValueError(f"{device_obj} reports no object-list length")
-    return [await _element(index) for index in range(1, min(length, CLIENT_POINT_SCAN_LIMIT) + 1)]
+    entries = [await _element(index) for index in range(1, min(length, CLIENT_POINT_SCAN_LIMIT) + 1)]
+    return entries, length
+
+
+class ClientObjectList(NamedTuple):
+    """Supported point objects among the first CLIENT_POINT_SCAN_LIMIT
+    entries of a device's object list, in device order."""
+
+    points: list[tuple[str, int]]
+    # True when the device's whole object list was within the scan limit:
+    # only then does an imported point missing from it prove anything.
+    complete: bool
 
 
 async def _read_client_object_list(
     app: Any,
     address: str,
     client_instance: int,
-) -> list[tuple[str, int]]:
-    """Supported point objects among the first CLIENT_POINT_SCAN_LIMIT entries
-    of a device's object list, in device order.
+) -> ClientObjectList:
+    """Read a device's object list for the point import.
 
-    A failed read is raised: the importer treats the returned list as
-    complete and flags imported points that are not in it as missing.
+    A failed read is raised: the importer flags imported points that a
+    complete list lacks as missing.
     """
     device_obj = f"device,{int(client_instance)}"
     try:
-        raw_list = await asyncio.wait_for(
-            app.read_object_list(address, device_obj),
-            timeout=CLIENT_OBJECTLIST_TIMEOUT_SECONDS,
+        raw_list = list(
+            await asyncio.wait_for(
+                app.read_object_list(address, device_obj),
+                timeout=CLIENT_OBJECTLIST_TIMEOUT_SECONDS,
+            )
         )
+        total = len(raw_list)
     except ErrorRejectAbortNack as err:
         # bacpypes3 falls back to element reads only for the Abort reasons
         # the standard prescribes (segmentation not supported, buffer
@@ -1610,12 +1626,12 @@ async def _read_client_object_list(
             address,
             err,
         )
-        raw_list = await asyncio.wait_for(
+        raw_list, total = await asyncio.wait_for(
             _read_object_list_elements(app, address, device_obj),
             timeout=CLIENT_OBJECTLIST_TIMEOUT_SECONDS,
         )
     object_list: list[tuple[str, int]] = []
-    for item in list(raw_list)[:CLIENT_POINT_SCAN_LIMIT]:
+    for item in raw_list[:CLIENT_POINT_SCAN_LIMIT]:
         parsed = _parse_object_list_item(item)
         if parsed is None:
             continue
@@ -1625,7 +1641,7 @@ async def _read_client_object_list(
             continue
         canonical_type = type_info[1]
         object_list.append((canonical_type, int(inst)))
-    return object_list
+    return ClientObjectList(object_list, complete=total <= CLIENT_POINT_SCAN_LIMIT)
 
 
 async def _discover_remote_clients(server: Any) -> list[tuple[int, str]]:
