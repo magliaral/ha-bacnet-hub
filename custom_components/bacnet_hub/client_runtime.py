@@ -500,7 +500,17 @@ def _client_device_info(
     """DeviceInfo for a discovered BACnet client, linked to the hub device."""
     diag_cache = _client_cache_get(hass, entry_id, client_id)
     device_data = dict(diag_cache.get("device", {}) or {})
-    info = DeviceInfo(
+    # The hub link goes into the constructor: HA 2026.12 turned DeviceInfo
+    # from a TypedDict into a dataclass and deprecated setting it like a dict
+    # (stops working in HA 2027.12); keyword arguments work with both.
+    hub_link: dict[str, Any] = {}
+    if _SUPPORTS_VIA_DEVICE_ID:
+        hub_device_id = _hub_device_id(hass, entry_id)
+        if hub_device_id:
+            hub_link["via_device_id"] = hub_device_id
+    else:
+        hub_link["via_device"] = (DOMAIN, entry_id)
+    return DeviceInfo(
         identifiers={(DOMAIN, client_id)},
         name=str(diag_cache.get("name") or client_display_name(client_instance)),
         manufacturer=_safe_text(device_data.get("vendor_name")),
@@ -508,14 +518,8 @@ def _client_device_info(
         sw_version=_safe_text(device_data.get("firmware_revision")),
         hw_version=_safe_text(device_data.get("hardware_revision")),
         serial_number=_safe_text(device_data.get("serial_number")),
+        **hub_link,
     )
-    if _SUPPORTS_VIA_DEVICE_ID:
-        hub_device_id = _hub_device_id(hass, entry_id)
-        if hub_device_id:
-            info["via_device_id"] = hub_device_id
-    else:
-        info["via_device"] = (DOMAIN, entry_id)
-    return info
 
 
 def _client_cache_get(hass: HomeAssistant, entry_id: str, client_id: str) -> dict[str, Any]:

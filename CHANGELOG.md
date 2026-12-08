@@ -41,6 +41,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   point import treat the shortened list as complete and flag the point as
   missing. A failed read now leaves the imported points untouched and
   requests another rescan of the device.
+- Home Assistant 2026.12 warned that the integration sets
+  `DeviceInfo['via_device_id']` like a dictionary, which stops working in
+  Home Assistant 2027.12. Client devices are now linked to the hub device
+  without it; older Home Assistant versions keep working as before.
 
 ## [2.4.1] - 2026-09-26
 

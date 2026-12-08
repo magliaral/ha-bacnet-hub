@@ -225,6 +225,33 @@ class FakeHass:
         self.data: dict[str, Any] = {}
 
 
+def _device_info_fields(info: Any) -> dict[str, Any]:
+    """The fields set in a DeviceInfo: a dataclass with as_dict() since HA
+    2026.12, a TypedDict (plain dict) on older cores."""
+    as_dict = getattr(info, "as_dict", None)
+    return as_dict() if callable(as_dict) else dict(info)
+
+
+def test_client_device_info_avoids_deprecated_mapping_access(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """HA 2026.12 turned DeviceInfo into a dataclass; setting or reading it
+    like a dict is reported and stops working in HA 2027.12."""
+    from custom_components.bacnet_hub import client_runtime as rt
+
+    hass = FakeHass()
+    monkeypatch.setattr(rt, "_SUPPORTS_VIA_DEVICE_ID", True)
+    rt._hub_device_id_set(hass, "entry-5", "hub-device-id")
+
+    with caplog.at_level("WARNING"):
+        info = rt._client_device_info(hass, "entry-5", "client-1", 3)
+
+    assert _device_info_fields(info)["via_device_id"] == "hub-device-id"
+    assert not [
+        record for record in caplog.records if "device infos are dataclasses" in record.getMessage()
+    ]
+
+
 def test_client_device_info_links_hub_by_registry_id(monkeypatch: pytest.MonkeyPatch) -> None:
     from custom_components.bacnet_hub import client_runtime as rt
 
@@ -239,15 +266,16 @@ def test_client_device_info_links_hub_by_registry_id(monkeypatch: pytest.MonkeyP
     )
 
     info = rt._client_device_info(hass, "entry-1", "client-1", 1031010)
+    fields = _device_info_fields(info)
 
-    assert info["identifiers"] == {("bacnet_hub", "client-1")}
-    assert info["name"] == "Controller"
-    assert info["manufacturer"] == "ACME"
-    assert info["model"] == "X1"
+    assert fields["identifiers"] == {("bacnet_hub", "client-1")}
+    assert fields["name"] == "Controller"
+    assert fields["manufacturer"] == "ACME"
+    assert fields["model"] == "X1"
     # HA 2026.9 rejects the deprecated via_device key for every entity after
     # the first one; only via_device_id (registry id) is allowed.
-    assert "via_device" not in info
-    assert info["via_device_id"] == "hub-device-id"
+    assert "via_device" not in fields
+    assert fields["via_device_id"] == "hub-device-id"
 
 
 def test_client_device_info_resolves_hub_from_registry(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -267,9 +295,10 @@ def test_client_device_info_resolves_hub_from_registry(monkeypatch: pytest.Monke
     monkeypatch.setattr(rt.dr, "async_get", lambda _hass: FakeRegistry())
 
     info = rt._client_device_info(hass, "entry-2", "client-9", 7)
-    assert info["via_device_id"] == "resolved-hub-id"
+    fields = _device_info_fields(info)
+    assert fields["via_device_id"] == "resolved-hub-id"
     assert lookups == [(("bacnet_hub", "entry-2"), "entry-2")]
-    assert "via_device" not in info
+    assert "via_device" not in fields
 
     # Second call is served from the cache, no further registry lookups.
     rt._client_device_info(hass, "entry-2", "client-9", 7)
@@ -289,9 +318,10 @@ def test_client_device_info_without_hub_device_omits_link(monkeypatch: pytest.Mo
     monkeypatch.setattr(rt.dr, "async_get", lambda _hass: FakeRegistry())
 
     info = rt._client_device_info(hass, "entry-3", "client-1", 3)
-    assert info["identifiers"] == {("bacnet_hub", "client-1")}
-    assert "via_device_id" not in info
-    assert "via_device" not in info
+    fields = _device_info_fields(info)
+    assert fields["identifiers"] == {("bacnet_hub", "client-1")}
+    assert "via_device_id" not in fields
+    assert "via_device" not in fields
 
 
 def test_client_device_info_legacy_core_uses_via_device(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -302,8 +332,9 @@ def test_client_device_info_legacy_core_uses_via_device(monkeypatch: pytest.Monk
     rt._hub_device_id_set(hass, "entry-4", "hub-device-id")
 
     info = rt._client_device_info(hass, "entry-4", "client-1", 3)
-    assert info["via_device"] == ("bacnet_hub", "entry-4")
-    assert "via_device_id" not in info
+    fields = _device_info_fields(info)
+    assert fields["via_device"] == ("bacnet_hub", "entry-4")
+    assert "via_device_id" not in fields
 
 
 # --- reads through bacpypes3's own client code --------------------------------
