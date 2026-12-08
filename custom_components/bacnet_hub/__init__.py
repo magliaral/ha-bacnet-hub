@@ -224,11 +224,17 @@ def _options_fingerprint(options: Dict[str, Any]) -> str:
 
 
 def _refresh_friendly_names_inplace(hass: HomeAssistant, published: List[Dict[str, Any]]) -> bool:
-    """Update friendly_name in-place from current HA state."""
+    """Update friendly_name in-place from current HA state.
+
+    An entity without a state (not loaded yet while Home Assistant starts, or
+    removed) keeps its stored name instead of falling back to its entity ID.
+    """
     changed = False
     for mapping in (published or []):
         entity_id = mapping.get("entity_id")
         if not entity_id:
+            continue
+        if mapping.get("friendly_name") and hass.states.get(entity_id) is None:
             continue
         new_name = mapping_friendly_name(hass, mapping)
         old_name = mapping.get("friendly_name")

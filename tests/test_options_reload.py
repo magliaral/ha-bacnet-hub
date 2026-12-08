@@ -152,3 +152,20 @@ def test_friendly_name_sync_saves_the_change_without_touching_entry_options() ->
     # later syncs change the setup's copies, never the stored options
     published[0]["friendly_name"] = "Changed again"
     assert entry.options["published"][0]["friendly_name"] == "Kitchen lamp"
+
+
+def test_friendly_name_sync_keeps_the_stored_name_while_the_entity_has_no_state() -> None:
+    """While Home Assistant starts, most entities have no state yet: the sync
+    then fell back to the entity ID and saved it in place of the name."""
+    hass = SimpleNamespace(states=SimpleNamespace(get=lambda entity_id: None))
+    stored = {"entity_id": "light.kitchen", "friendly_name": "Kitchen lamp"}
+    unnamed = {"entity_id": "light.hall"}
+
+    published = [dict(stored)]
+    assert _refresh_friendly_names_inplace(hass, published) is False
+    assert published == [stored]
+
+    # a mapping without a name still gets one
+    published = [dict(unnamed)]
+    assert _refresh_friendly_names_inplace(hass, published) is True
+    assert published[0]["friendly_name"] == "light.hall"

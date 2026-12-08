@@ -16,6 +16,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   stored options instead of on a copy, so Home Assistant saw no change and
   did not save them. They are now saved like any other options change,
   still without reloading the hub.
+- While Home Assistant starts, a published entity that has no state yet no
+  longer gets its entity ID as name and BACnet description; it keeps the
+  stored name until its state is there.
 
 ## [2.4.6] - 2026-12-08
 
