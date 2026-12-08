@@ -12,6 +12,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   as missing when they moved beyond the first 128 entries of its object
   list: the check for a cut list counted only the point objects among those
   entries. It now uses the length of the device's whole object list.
+- Updated friendly names of published entities were changed inside the
+  stored options instead of on a copy, so Home Assistant saw no change and
+  did not save them. They are now saved like any other options change,
+  still without reloading the hub.
 
 ## [2.4.6] - 2026-12-08
 

@@ -244,16 +244,26 @@ def _save_options_without_reload(
     """Save options that need no reload, such as synchronized friendly names.
 
     The update listener skips one call while KEY_SUPPRESS_RELOAD is set, but
-    Home Assistant only calls it when the options really changed. A flag left
-    behind would swallow the next real options change, for example one made
-    in the options flow, so it is cleared again when nothing was saved.
+    Home Assistant only calls it when the options really changed, and only
+    once it is registered at the end of async_setup_entry. A flag left behind
+    would swallow the next real options change, for example one made in the
+    options flow, so it is set only when a listener call will consume it.
     """
     domain_data = hass.data.setdefault(DOMAIN, {})
-    domain_data[KEY_SUPPRESS_RELOAD] = True
+    listener_registered = bool(getattr(entry, "update_listeners", None))
+    if listener_registered:
+        domain_data[KEY_SUPPRESS_RELOAD] = True
     if hass.config_entries.async_update_entry(entry, options=new_options):
         return True
     domain_data.pop(KEY_SUPPRESS_RELOAD, None)
     return False
+
+
+def _copy_published(published: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Copies of the published mappings, so a change to them never reaches
+    the dicts inside entry.options (Home Assistant compares old and new
+    options to decide whether anything changed)."""
+    return [dict(mapping) if isinstance(mapping, dict) else mapping for mapping in published]
 
 
 def _entry_by_id(hass: HomeAssistant, entry_id: str) -> ConfigEntry | None:
@@ -1245,7 +1255,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     merged_config: Dict[str, Any] = {**(entry.data or {}), **(entry.options or {})}
     _LOGGER.debug("Merged options for %s (%s): %s", DOMAIN, entry.entry_id, merged_config)
 
-    published: List[Dict[str, Any]] = merged_config.get("published") or []
+    # The friendly-name sync below changes these mappings; working on copies
+    # keeps entry.options untouched until the change is saved through
+    # async_update_entry. Server, publisher and cache share these copies.
+    published: List[Dict[str, Any]] = _copy_published(merged_config.get("published") or [])
+    merged_config["published"] = published
     removed_stale_entities = _cleanup_orphan_published_entities(hass, entry, published)
     removed_stale_entities += _cleanup_removed_entities(hass, entry)
     if removed_stale_entities:
@@ -1273,7 +1287,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if PERSIST_FRIENDLY_ON_START and updated_now:
         try:
             new_options = dict(entry.options or {})
-            new_options["published"] = published
+            new_options["published"] = _copy_published(published)
             if _save_options_without_reload(hass, entry, new_options):
                 _LOGGER.info("friendly_name updated in options (Entry %s).", entry.entry_id)
         except Exception:
@@ -1286,7 +1300,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 hass.data[DOMAIN][KEY_PUBLISHED_CACHE][entry.entry_id] = late_published
                 if PERSIST_FRIENDLY_ON_START:
                     new_options = dict(entry.options or {})
-                    new_options["published"] = late_published
+                    new_options["published"] = _copy_published(late_published)
                     if _save_options_without_reload(hass, entry, new_options):
                         _LOGGER.info("friendly_name updated again after start (Entry %s).", entry.entry_id)
 
