@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [2.4.5] - 2026-12-08
+
 ### Changed
 
 - bacpypes3 is pinned to 0.1.1 (was 0.0.108). It now decodes a device's
@@ -303,7 +305,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 Releases before 2.0.0 are documented in the GitHub releases.
 
-[Unreleased]: https://github.com/magliaral/ha-bacnet-hub/compare/v2.4.1...HEAD
+[Unreleased]: https://github.com/magliaral/ha-bacnet-hub/compare/v2.4.5...HEAD
+[2.4.5]: https://github.com/magliaral/ha-bacnet-hub/compare/v2.4.1...v2.4.5
 [2.4.1]: https://github.com/magliaral/ha-bacnet-hub/compare/v2.3.1...v2.4.1
 [2.3.1]: https://github.com/magliaral/ha-bacnet-hub/compare/v2.3.0...v2.3.1
 [2.3.0]: https://github.com/magliaral/ha-bacnet-hub/compare/v2.2.0...v2.3.0
