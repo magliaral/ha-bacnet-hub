@@ -47,11 +47,14 @@ _LOGGER = logging.getLogger(__name__)
 
 # bacpypes3 modules whose debug output is useful for protocol diagnostics:
 # application-level request/indication/response/confirmation, the COV
-# client/server handlers and Who-Is/I-Am processing.
+# client/server handlers, Who-Is/I-Am processing, and the read/write property
+# services, which name the property and array index of every client read
+# (bacpypes3.app only names the request type).
 BACPYPES_DEBUG_MODULES: tuple[str, ...] = (
     "bacpypes3.app",
     "bacpypes3.service.cov",
     "bacpypes3.service.device",
+    "bacpypes3.service.object",
 )
 
 

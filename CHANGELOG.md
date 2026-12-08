@@ -50,6 +50,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   restart: the friendly-name sync at startup left a "skip the next reload"
   marker behind whenever it found nothing to save, and that marker swallowed
   the next real change.
+- The bacpypes3 debug logging option did not cover the read and write
+  property services, so the log showed that the hub read something but not
+  which property or array index. It now does, which shows for example
+  whether a device's object list was read in one request.
 
 ## [2.4.1] - 2026-09-26
 

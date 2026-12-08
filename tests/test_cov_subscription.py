@@ -494,6 +494,60 @@ def test_set_bacpypes_debug_toggles_module_flags() -> None:
         logger.setLevel(logging.NOTSET)
 
 
+async def test_debug_option_shows_which_property_a_read_asks_for(caplog) -> None:
+    """With the debug option on, a client read names the property and array
+    index (bacpypes3.service.object); this is how the log shows whether a
+    device's object list was read in one request or element by element."""
+    import logging
+
+    import bacpypes3.service.object as object_module
+    from bacpypes3.apdu import ReadPropertyACK, ReadPropertyRequest
+    from bacpypes3.app import Application
+    from bacpypes3.constructeddata import ArrayOf
+    from bacpypes3.vendor import get_vendor_info
+
+    from custom_components.bacnet_hub.server import BACPYPES_DEBUG_MODULES, set_bacpypes_debug
+
+    assert "bacpypes3.service.object" in BACPYPES_DEBUG_MODULES
+
+    objects = [ObjectIdentifier("device,1031010"), ObjectIdentifier(OID)]
+    app = Application.__new__(Application)
+    sent: list[Any] = []
+
+    async def _get_vendor_info(device_address: Any = None) -> Any:
+        return get_vendor_info(0)
+
+    async def _request(apdu: Any) -> Any:
+        sent.append(apdu)
+        assert isinstance(apdu, ReadPropertyRequest)
+        return ReadPropertyACK(
+            objectIdentifier=apdu.objectIdentifier,
+            propertyIdentifier=apdu.propertyIdentifier,
+            propertyValue=BacAny(ArrayOf(ObjectIdentifier)(objects)),
+        )
+
+    app.get_vendor_info = _get_vendor_info
+    app.request = _request
+
+    logger = logging.getLogger("bacpypes3.service.object")
+    before = object_module._debug
+    try:
+        assert "bacpypes3.service.object" in set_bacpypes_debug(True)
+        with caplog.at_level(logging.DEBUG, logger="bacpypes3.service.object"):
+            result = await app.read_object_list(ADDRESS, "device,1031010")
+    finally:
+        set_bacpypes_debug(False, ["bacpypes3.service.object"])
+        object_module._debug = before
+        logger.setLevel(logging.NOTSET)
+
+    assert list(result) == objects
+    assert len(sent) == 1
+    messages = [record.getMessage() for record in caplog.records]
+    assert any(message.startswith("read_object_list ") for message in messages)
+    reads = [message for message in messages if message.startswith("read_property ")]
+    assert len(reads) == 1 and "object-list" in reads[0] and reads[0].endswith(" None")
+
+
 # --- silent devices ---------------------------------------------------------
 
 
