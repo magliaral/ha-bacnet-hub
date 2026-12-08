@@ -238,6 +238,24 @@ def _refresh_friendly_names_inplace(hass: HomeAssistant, published: List[Dict[st
     return changed
 
 
+def _save_options_without_reload(
+    hass: HomeAssistant, entry: ConfigEntry, new_options: Dict[str, Any]
+) -> bool:
+    """Save options that need no reload, such as synchronized friendly names.
+
+    The update listener skips one call while KEY_SUPPRESS_RELOAD is set, but
+    Home Assistant only calls it when the options really changed. A flag left
+    behind would swallow the next real options change, for example one made
+    in the options flow, so it is cleared again when nothing was saved.
+    """
+    domain_data = hass.data.setdefault(DOMAIN, {})
+    domain_data[KEY_SUPPRESS_RELOAD] = True
+    if hass.config_entries.async_update_entry(entry, options=new_options):
+        return True
+    domain_data.pop(KEY_SUPPRESS_RELOAD, None)
+    return False
+
+
 def _entry_by_id(hass: HomeAssistant, entry_id: str) -> ConfigEntry | None:
     getter = getattr(hass.config_entries, "async_get_entry", None)
     if callable(getter):
@@ -785,7 +803,10 @@ async def _async_sync_auto_mappings(hass: HomeAssistant, entry_id: str) -> bool:
     new_options["published"] = kept
     new_options["counters"] = counters
     new_options["instance_hints"] = instance_hints
-    hass.config_entries.async_update_entry(entry, options=new_options)
+    # The update listener waits for the reload this update triggers, which
+    # Home Assistant only does when the stored options actually change.
+    if not hass.config_entries.async_update_entry(entry, options=new_options):
+        return False
     _LOGGER.info(
         "Auto mapping sync updated entry %s (mode=%s, added=%d, removed=%d)",
         entry_id,
@@ -1253,9 +1274,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         try:
             new_options = dict(entry.options or {})
             new_options["published"] = published
-            hass.data[DOMAIN][KEY_SUPPRESS_RELOAD] = True
-            hass.config_entries.async_update_entry(entry, options=new_options)
-            _LOGGER.info("friendly_name updated in options (Entry %s).", entry.entry_id)
+            if _save_options_without_reload(hass, entry, new_options):
+                _LOGGER.info("friendly_name updated in options (Entry %s).", entry.entry_id)
         except Exception:
             _LOGGER.exception("Could not update options (friendly_name sync).")
 
@@ -1267,9 +1287,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 if PERSIST_FRIENDLY_ON_START:
                     new_options = dict(entry.options or {})
                     new_options["published"] = late_published
-                    hass.data[DOMAIN][KEY_SUPPRESS_RELOAD] = True
-                    hass.config_entries.async_update_entry(entry, options=new_options)
-                    _LOGGER.info("friendly_name updated again after start (Entry %s).", entry.entry_id)
+                    if _save_options_without_reload(hass, entry, new_options):
+                        _LOGGER.info("friendly_name updated again after start (Entry %s).", entry.entry_id)
 
                 server = hass.data[DOMAIN][KEY_SERVERS].get(entry.entry_id)
                 if server and server.publisher:

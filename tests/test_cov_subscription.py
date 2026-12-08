@@ -3,6 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import subprocess
+import sys
+import textwrap
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -14,7 +19,7 @@ from bacpypes3.apdu import (
     SubscribeCOVRequest,
     UnconfirmedCOVNotificationRequest,
 )
-from bacpypes3.basetypes import PropertyIdentifier, PropertyValue
+from bacpypes3.basetypes import PropertyIdentifier, PropertyReference, PropertyValue
 from bacpypes3.constructeddata import Any as BacAny
 from bacpypes3.errors import ServicesError
 from bacpypes3.pdu import Address
@@ -253,7 +258,7 @@ def _notification(cls: type, pid: int = 8123, oid: str = OID, value: float = 21.
         listOfValues=[
             PropertyValue(
                 propertyIdentifier=PropertyIdentifier.presentValue,
-                value=BacAny(Real(value)),
+                propertyValue=BacAny(Real(value)),
             )
         ],
     )
@@ -489,6 +494,60 @@ def test_set_bacpypes_debug_toggles_module_flags() -> None:
         logger.setLevel(logging.NOTSET)
 
 
+async def test_debug_option_shows_which_property_a_read_asks_for(caplog) -> None:
+    """With the debug option on, a client read names the property and array
+    index (bacpypes3.service.object); this is how the log shows whether a
+    device's object list was read in one request or element by element."""
+    import logging
+
+    import bacpypes3.service.object as object_module
+    from bacpypes3.apdu import ReadPropertyACK, ReadPropertyRequest
+    from bacpypes3.app import Application
+    from bacpypes3.constructeddata import ArrayOf
+    from bacpypes3.vendor import get_vendor_info
+
+    from custom_components.bacnet_hub.server import BACPYPES_DEBUG_MODULES, set_bacpypes_debug
+
+    assert "bacpypes3.service.object" in BACPYPES_DEBUG_MODULES
+
+    objects = [ObjectIdentifier("device,1031010"), ObjectIdentifier(OID)]
+    app = Application.__new__(Application)
+    sent: list[Any] = []
+
+    async def _get_vendor_info(device_address: Any = None) -> Any:
+        return get_vendor_info(0)
+
+    async def _request(apdu: Any) -> Any:
+        sent.append(apdu)
+        assert isinstance(apdu, ReadPropertyRequest)
+        return ReadPropertyACK(
+            objectIdentifier=apdu.objectIdentifier,
+            propertyIdentifier=apdu.propertyIdentifier,
+            propertyValue=BacAny(ArrayOf(ObjectIdentifier)(objects)),
+        )
+
+    app.get_vendor_info = _get_vendor_info
+    app.request = _request
+
+    logger = logging.getLogger("bacpypes3.service.object")
+    before = object_module._debug
+    try:
+        assert "bacpypes3.service.object" in set_bacpypes_debug(True)
+        with caplog.at_level(logging.DEBUG, logger="bacpypes3.service.object"):
+            result = await app.read_object_list(ADDRESS, "device,1031010")
+    finally:
+        set_bacpypes_debug(False, ["bacpypes3.service.object"])
+        object_module._debug = before
+        logger.setLevel(logging.NOTSET)
+
+    assert list(result) == objects
+    assert len(sent) == 1
+    messages = [record.getMessage() for record in caplog.records]
+    assert any(message.startswith("read_object_list ") for message in messages)
+    reads = [message for message in messages if message.startswith("read_property ")]
+    assert len(reads) == 1 and "object-list" in reads[0] and reads[0].endswith(" None")
+
+
 # --- silent devices ---------------------------------------------------------
 
 
@@ -555,33 +614,107 @@ def test_unsupported_cov_property_cache_is_per_client_and_object_type() -> None:
     assert _client_cov_unsupported(hass, "entry", "client_1") is cache
 
 
-# --- bacpypes3 error types for services it does not register ---------------------
+# --- device Error answers (JoelBender/BACpypes3#134) ---------------------------
+
+# Error-PDU as a controller sends it for SubscribeCOVProperty (service 28):
+# invoke id 7, error class property (2), error code not-cov-property (44).
+NOT_COV_PROPERTY_ERROR = bytes([0x50, 0x07, 28, 0x91, 0x02, 0x91, 0x2C])
 
 
-def test_missing_bacpypes3_error_types_are_registered_and_decode() -> None:
-    from bacpypes3.apdu import APCISequence, APDU, error_types
+def test_bacpypes3_registers_the_error_types_itself() -> None:
+    """Since bacpypes3 0.1.0 the Error types of these confirmed services come
+    from bacpypes3 (JoelBender/BACpypes3#134); importing the hub must not
+    register or replace any, least of all the dedicated
+    SubscribeCOVPropertyMultiple-Error of service 30. Checked in a fresh
+    interpreter, because the test process imported the hub long ago."""
+    script = textwrap.dedent(
+        """
+        import importlib, json
+        importlib.import_module("homeassistant")
+        from bacpypes3.apdu import error_types
+        before = dict(error_types)
+        importlib.import_module("custom_components.bacnet_hub.client_runtime")
+        importlib.import_module("custom_components.bacnet_hub.server")
+        print(json.dumps({
+            "from_bacpypes3": sorted(k for k in range(27, 33) if k in before),
+            "changed_by_hub": sorted(
+                k for k in error_types if before.get(k) is not error_types[k]
+            ),
+            "service_30": getattr(error_types.get(30), "__name__", None),
+        }))
+        """
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=Path(__file__).resolve().parent.parent,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    result = json.loads(completed.stdout.strip().splitlines()[-1])
+
+    assert result["from_bacpypes3"] == [27, 28, 29, 30, 31, 32]
+    assert result["changed_by_hub"] == []
+    assert result["service_30"] == "SubscribeCOVPropertyMultipleError"
+
+
+def test_subscribe_cov_property_error_answer_decodes() -> None:
+    from bacpypes3.apdu import APCISequence, APDU
     from bacpypes3.basetypes import ErrorClass, ErrorCode
     from bacpypes3.pdu import PDU
 
-    from custom_components.bacnet_hub.client_runtime import (
-        BACPYPES3_MISSING_ERROR_SERVICES,
-        register_missing_bacpypes3_error_types,
-    )
-
-    # Importing client_runtime already registered them; a second call is a no-op.
-    assert register_missing_bacpypes3_error_types() == []
-    assert all(service in error_types for service in BACPYPES3_MISSING_ERROR_SERVICES)
-
-    # Error-PDU as a controller sends it for SubscribeCOVProperty (service 28):
-    # invoke id 7, error class property (2), error code not-cov-property (44).
-    raw = bytes([0x50, 0x07, 28, 0x91, 0x02, 0x91, 0x2C])
-    apdu = APDU.decode(PDU(raw))
-    error = APCISequence.decode(apdu)
+    error = APCISequence.decode(APDU.decode(PDU(NOT_COV_PROPERTY_ERROR)))
 
     assert isinstance(error, ErrorRejectAbortNack)
+    assert error.apduInvokeID == 7
     assert error.errorClass == ErrorClass.property
     assert error.errorCode == ErrorCode.notCovProperty
     assert "not-cov-property" in str(error)
+
+
+async def test_undecodable_error_answer_resolves_the_pending_request() -> None:
+    """An answer bacpypes3 cannot decode still reaches the waiting request as
+    an error (bacpypes3 0.1.0, commit 605e8d0) instead of leaving it open."""
+    from unittest.mock import AsyncMock, patch
+
+    from bacpypes3.apdu import APDU, Error
+    from bacpypes3.app import Application
+    from bacpypes3.appservice import ApplicationServiceAccessPoint
+    from bacpypes3.comm import ServiceAccessPoint
+    from bacpypes3.pdu import PDU
+
+    # the same Error-PDU, cut off after the error class
+    answer = APDU.decode(PDU(NOT_COV_PROPERTY_ERROR[:5]))
+    answer.pduSource = Address(ADDRESS)
+    answer.pduDestination = Address("192.168.1.2")
+
+    asap = ApplicationServiceAccessPoint.__new__(ApplicationServiceAccessPoint)
+    with patch.object(ServiceAccessPoint, "sap_response", new_callable=AsyncMock) as passed_on:
+        await asap.sap_response(answer)
+    error = passed_on.call_args[0][1]
+
+    assert isinstance(error, Error)
+    assert error.apduInvokeID == 7
+    assert error.pduSource == Address(ADDRESS)
+    assert "invalid-tag" in str(error)
+
+    request = SubscribeCOVPropertyRequest(
+        subscriberProcessIdentifier=8123,
+        monitoredObjectIdentifier=ObjectIdentifier(OID),
+        issueConfirmedNotifications=True,
+        lifetime=600,
+        monitoredPropertyIdentifier=PropertyReference(propertyIdentifier="priorityArray"),
+        destination=Address(ADDRESS),
+    )
+    request.apduInvokeID = 7
+    future = asyncio.get_running_loop().create_future()
+    app = Application.__new__(Application)
+    app._requests = {Address(ADDRESS): [(request, future)]}
+
+    await app.confirmation(error)
+
+    assert future.done()
+    assert future.exception() is error
 
 
 async def test_property_subscription_reports_decoded_device_error() -> None:

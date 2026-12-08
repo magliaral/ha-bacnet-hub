@@ -8,12 +8,9 @@ from datetime import timedelta
 from typing import Any, Callable, Dict
 
 from bacpypes3.apdu import (
-    ConfirmedServiceChoice,
-    Error as BacnetError,
     ErrorRejectAbortNack,
     SubscribeCOVPropertyRequest,
     SubscribeCOVRequest,
-    error_types as _bacpypes3_error_types,
 )
 from bacpypes3.basetypes import ErrorType, PropertyIdentifier, PropertyReference
 from bacpypes3.pdu import Address
@@ -57,7 +54,12 @@ CLIENT_DISCOVERY_TIMEOUT_SECONDS = 3.0
 CLIENT_READ_TIMEOUT_SECONDS = 2.5
 CLIENT_OBJECTLIST_SCAN_LIMIT = 16
 CLIENT_OBJECTLIST_READ_TIMEOUT_SECONDS = 0.6
+# Upper bound for reading a device's whole object list for the point import.
+# bacpypes3 reads the array in one request and falls back to reading the
+# elements (four at a time) when the device cannot segment the answer.
+CLIENT_OBJECTLIST_TIMEOUT_SECONDS = 30.0
 CLIENT_POINT_REFRESH_TIMEOUT_SECONDS = 6.0
+# Only the first entries of a device's object list are imported as points.
 CLIENT_POINT_SCAN_LIMIT = 128
 CLIENT_REDISCOVERY_INTERVAL = timedelta(minutes=15)
 CLIENT_REFRESH_MIN_SECONDS = 55.0
@@ -91,9 +93,10 @@ CLIENT_COV_SUBSCRIBE_MAX_PARALLEL = 4
 # subscriptions; the hub then renews in place, at most this often per point.
 CLIENT_COV_IAM_REFRESH_MIN_SECONDS = 30.0
 # Upper bound for one SubscribeCOV / SubscribeCOVProperty / cancel request.
-# bacpypes3 leaves the timeout to the caller: a device that never answers
-# (seen with SubscribeCOVProperty for priorityArray on a bacnet-stack based
-# controller) would otherwise block the registration forever.
+# bacpypes3 only gives up on a silent device after apduTimeout times
+# (retries + 1), 12 s with its defaults, and resends the request meanwhile;
+# the cap keeps a registration below that and also ends the wait for an
+# answer that never reaches the request.
 CLIENT_COV_REQUEST_TIMEOUT_SECONDS = 10.0
 
 # Delay before reading back presentValue after a write/relinquish. A write
@@ -497,7 +500,17 @@ def _client_device_info(
     """DeviceInfo for a discovered BACnet client, linked to the hub device."""
     diag_cache = _client_cache_get(hass, entry_id, client_id)
     device_data = dict(diag_cache.get("device", {}) or {})
-    info = DeviceInfo(
+    # The hub link goes into the constructor: HA 2026.12 turned DeviceInfo
+    # from a TypedDict into a dataclass and deprecated setting it like a dict
+    # (stops working in HA 2027.12); keyword arguments work with both.
+    hub_link: dict[str, Any] = {}
+    if _SUPPORTS_VIA_DEVICE_ID:
+        hub_device_id = _hub_device_id(hass, entry_id)
+        if hub_device_id:
+            hub_link["via_device_id"] = hub_device_id
+    else:
+        hub_link["via_device"] = (DOMAIN, entry_id)
+    return DeviceInfo(
         identifiers={(DOMAIN, client_id)},
         name=str(diag_cache.get("name") or client_display_name(client_instance)),
         manufacturer=_safe_text(device_data.get("vendor_name")),
@@ -505,14 +518,8 @@ def _client_device_info(
         sw_version=_safe_text(device_data.get("firmware_revision")),
         hw_version=_safe_text(device_data.get("hardware_revision")),
         serial_number=_safe_text(device_data.get("serial_number")),
+        **hub_link,
     )
-    if _SUPPORTS_VIA_DEVICE_ID:
-        hub_device_id = _hub_device_id(hass, entry_id)
-        if hub_device_id:
-            info["via_device_id"] = hub_device_id
-    else:
-        info["via_device"] = (DOMAIN, entry_id)
-    return info
 
 
 def _client_cache_get(hass: HomeAssistant, entry_id: str, client_id: str) -> dict[str, Any]:
@@ -1000,45 +1007,6 @@ def _point_platform(point: dict[str, Any]) -> str:
 
 _LOGGER = logging.getLogger(__name__)
 
-# Confirmed services for which bacpypes3 (<= 0.0.108) registers no Error
-# type. An Error-PDU for one of them fails to decode ("unrecognized service
-# choice") and the request future never resolves, so a device's regular
-# Result(-) looks like silence. Seen with SubscribeCOVProperty, where a
-# controller's not-cov-property answer was lost.
-BACPYPES3_MISSING_ERROR_SERVICES: tuple[int, ...] = (
-    int(ConfirmedServiceChoice.lifeSafetyOperation),
-    int(ConfirmedServiceChoice.subscribeCOVProperty),
-    int(ConfirmedServiceChoice.getEventInformation),
-    int(ConfirmedServiceChoice.subscribeCOVPropertyMultiple),
-    int(ConfirmedServiceChoice.confirmedCOVNotificationMultiple),
-    int(ConfirmedServiceChoice.confirmedAuditNotification),
-)
-
-
-def register_missing_bacpypes3_error_types(
-    services: tuple[int, ...] = BACPYPES3_MISSING_ERROR_SERVICES,
-) -> list[int]:
-    """Register plain Error types for confirmed services bacpypes3 lacks.
-
-    Idempotent; returns the service choices added by this call.
-    """
-    added: list[int] = []
-    for service_choice in services:
-        if service_choice in _bacpypes3_error_types:
-            continue
-        _bacpypes3_error_types[service_choice] = type(
-            f"Error({ConfirmedServiceChoice(service_choice)})",
-            (BacnetError,),
-            {"service_choice": service_choice},
-        )
-        added.append(int(service_choice))
-    return added
-
-
-# Register at import so every code path that awaits a device answer sees a
-# decoded Error instead of a hang.
-register_missing_bacpypes3_error_types()
-
 
 def _merge_non_none(previous: dict[str, Any], current: dict[str, Any]) -> dict[str, Any]:
     merged = dict(previous or {})
@@ -1120,19 +1088,16 @@ async def _read_remote_properties(
 
     rpm = getattr(app, "read_property_multiple", None)
     if callable(rpm):
-        for args in (
-            (address, objid, unique_props),
-            (address, [(objid, unique_props)]),
-        ):
-            try:
-                raw = await asyncio.wait_for(rpm(*args), timeout=timeout)
-            except asyncio.CancelledError:
-                raise
-            except BaseException:
-                continue
-            mapped = _map_rpm_result(raw, unique_props)
-            if mapped is None:
-                continue
+        # bacpypes3 takes a flat list: object identifier, its property list,
+        # next object identifier, ...
+        try:
+            raw = await asyncio.wait_for(rpm(address, [objid, unique_props]), timeout=timeout)
+        except asyncio.CancelledError:
+            raise
+        except BaseException:
+            raw = None
+        mapped = _map_rpm_result(raw, unique_props)
+        if mapped is not None:
             result.update(mapped)
             if all(prop in result for prop in unique_props):
                 return result
@@ -1597,40 +1562,18 @@ async def _read_client_object_list(
     address: str,
     client_instance: int,
 ) -> list[tuple[str, int]]:
-    device_obj = f"device,{int(client_instance)}"
-    object_list: list[tuple[str, int]] = []
-    try:
-        list_len = _to_int(
-            await _read_remote_property(
-                app,
-                address,
-                device_obj,
-                "objectList",
-                array_index=0,
-                timeout=CLIENT_OBJECTLIST_READ_TIMEOUT_SECONDS,
-            )
-        )
-    except asyncio.CancelledError:
-        raise
-    except BaseException:
-        list_len = None
-    if not list_len or list_len <= 0:
-        return object_list
+    """Supported point objects among the first CLIENT_POINT_SCAN_LIMIT entries
+    of a device's object list, in device order.
 
-    for idx in range(1, min(list_len, CLIENT_POINT_SCAN_LIMIT) + 1):
-        try:
-            item = await _read_remote_property(
-                app,
-                address,
-                device_obj,
-                "objectList",
-                array_index=idx,
-                timeout=CLIENT_OBJECTLIST_READ_TIMEOUT_SECONDS,
-            )
-        except asyncio.CancelledError:
-            raise
-        except BaseException:
-            continue
+    A failed read is raised: the importer treats the returned list as
+    complete and flags imported points that are not in it as missing.
+    """
+    raw_list = await asyncio.wait_for(
+        app.read_object_list(address, f"device,{int(client_instance)}"),
+        timeout=CLIENT_OBJECTLIST_TIMEOUT_SECONDS,
+    )
+    object_list: list[tuple[str, int]] = []
+    for item in list(raw_list)[:CLIENT_POINT_SCAN_LIMIT]:
         parsed = _parse_object_list_item(item)
         if parsed is None:
             continue

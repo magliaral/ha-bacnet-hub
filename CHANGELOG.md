@@ -6,6 +6,57 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [2.4.5] - 2026-12-08
+
+### Changed
+
+- bacpypes3 is pinned to 0.1.1 (was 0.0.108). It now decodes a device's
+  Error answer to SubscribeCOVProperty and a few other confirmed services
+  itself (JoelBender/BACpypes3#134), so the hub no longer registers its own
+  Error types for them; an answer that still cannot be decoded now reaches the
+  waiting request as an error instead of leaving it open. The 10-second limit
+  per COV request stays for devices that do not answer at all.
+- The hub's BACnet device reports protocol revision 31 (was 22) and lists the
+  object types and services it actually supports; 0.0.108 left the object
+  types empty, listed some services the hub does not offer and left out
+  Who-Is and I-Am. BACnet clients that keep a copy of the device description
+  may need to read it again.
+- Client points are now really read with ReadPropertyMultiple, one request
+  per point instead of one per property; with 0.0.108 the hub's request was
+  rejected before it was sent. Devices without ReadPropertyMultiple are still
+  read property by property.
+- A device's object list is read in one request; bacpypes3 reads it element
+  by element only when the device cannot send it in one piece. As before,
+  points are imported from the first 128 entries.
+- COV notifications for BACnet writes to published objects come from
+  bacpypes3 itself now; the hub no longer sets the value back and forth to
+  trigger them.
+- Some BACnet unit names follow the standard now, for example `kelvin`
+  instead of `degrees-kelvin`, `kiloohms` instead of `kilohms` and
+  `microsiemens` instead of `micro-siemens`; imported points with such units
+  show the new name. Entities published with the unit `K` get the BACnet unit
+  kelvin, which 0.0.108 had no name for.
+
+### Fixed
+
+- A single object-list entry that could not be read during a rescan made the
+  point import treat the shortened list as complete and flag the point as
+  missing. A failed read now leaves the imported points untouched and
+  requests another rescan of the device.
+- Home Assistant 2026.12 warned that the integration sets
+  `DeviceInfo['via_device_id']` like a dictionary, which stops working in
+  Home Assistant 2027.12. Client devices are now linked to the hub device
+  without it; older Home Assistant versions keep working as before.
+- A change in the hub's options (for example switching on the bacpypes3
+  debug logging) could be saved without taking effect until the next
+  restart: the friendly-name sync at startup left a "skip the next reload"
+  marker behind whenever it found nothing to save, and that marker swallowed
+  the next real change.
+- The bacpypes3 debug logging option did not cover the read and write
+  property services, so the log showed that the hub read something but not
+  which property or array index. It now does, which shows for example
+  whether a device's object list was read in one request.
+
 ## [2.4.1] - 2026-09-26
 
 ### Changed
@@ -254,7 +305,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 Releases before 2.0.0 are documented in the GitHub releases.
 
-[Unreleased]: https://github.com/magliaral/ha-bacnet-hub/compare/v2.4.1...HEAD
+[Unreleased]: https://github.com/magliaral/ha-bacnet-hub/compare/v2.4.5...HEAD
+[2.4.5]: https://github.com/magliaral/ha-bacnet-hub/compare/v2.4.1...v2.4.5
 [2.4.1]: https://github.com/magliaral/ha-bacnet-hub/compare/v2.3.1...v2.4.1
 [2.3.1]: https://github.com/magliaral/ha-bacnet-hub/compare/v2.3.0...v2.3.1
 [2.3.0]: https://github.com/magliaral/ha-bacnet-hub/compare/v2.2.0...v2.3.0

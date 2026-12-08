@@ -1,11 +1,14 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Callable
 
 import pytest
-from bacpypes3.primitivedata import Null
+from bacpypes3.basetypes import PropertyIdentifier
+from bacpypes3.constructeddata import Any as BacAny
+from bacpypes3.primitivedata import Null, ObjectIdentifier, Real
 
 from custom_components.bacnet_hub.client_runtime import (
+    CLIENT_POINT_SCAN_LIMIT,
     DEFAULT_WRITE_PRIORITY,
     WRITE_PRIORITY_OPTIONS,
     _normalize_priority_array,
@@ -16,6 +19,8 @@ from custom_components.bacnet_hub.client_runtime import (
     _point_is_writable,
     _point_platform,
     _point_unique_id,
+    _read_client_object_list,
+    _read_remote_properties,
     _read_remote_property,
     _write_client_point_present_value,
 )
@@ -220,6 +225,33 @@ class FakeHass:
         self.data: dict[str, Any] = {}
 
 
+def _device_info_fields(info: Any) -> dict[str, Any]:
+    """The fields set in a DeviceInfo: a dataclass with as_dict() since HA
+    2026.12, a TypedDict (plain dict) on older cores."""
+    as_dict = getattr(info, "as_dict", None)
+    return as_dict() if callable(as_dict) else dict(info)
+
+
+def test_client_device_info_avoids_deprecated_mapping_access(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """HA 2026.12 turned DeviceInfo into a dataclass; setting or reading it
+    like a dict is reported and stops working in HA 2027.12."""
+    from custom_components.bacnet_hub import client_runtime as rt
+
+    hass = FakeHass()
+    monkeypatch.setattr(rt, "_SUPPORTS_VIA_DEVICE_ID", True)
+    rt._hub_device_id_set(hass, "entry-5", "hub-device-id")
+
+    with caplog.at_level("WARNING"):
+        info = rt._client_device_info(hass, "entry-5", "client-1", 3)
+
+    assert _device_info_fields(info)["via_device_id"] == "hub-device-id"
+    assert not [
+        record for record in caplog.records if "device infos are dataclasses" in record.getMessage()
+    ]
+
+
 def test_client_device_info_links_hub_by_registry_id(monkeypatch: pytest.MonkeyPatch) -> None:
     from custom_components.bacnet_hub import client_runtime as rt
 
@@ -234,15 +266,16 @@ def test_client_device_info_links_hub_by_registry_id(monkeypatch: pytest.MonkeyP
     )
 
     info = rt._client_device_info(hass, "entry-1", "client-1", 1031010)
+    fields = _device_info_fields(info)
 
-    assert info["identifiers"] == {("bacnet_hub", "client-1")}
-    assert info["name"] == "Controller"
-    assert info["manufacturer"] == "ACME"
-    assert info["model"] == "X1"
+    assert fields["identifiers"] == {("bacnet_hub", "client-1")}
+    assert fields["name"] == "Controller"
+    assert fields["manufacturer"] == "ACME"
+    assert fields["model"] == "X1"
     # HA 2026.9 rejects the deprecated via_device key for every entity after
     # the first one; only via_device_id (registry id) is allowed.
-    assert "via_device" not in info
-    assert info["via_device_id"] == "hub-device-id"
+    assert "via_device" not in fields
+    assert fields["via_device_id"] == "hub-device-id"
 
 
 def test_client_device_info_resolves_hub_from_registry(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -262,9 +295,10 @@ def test_client_device_info_resolves_hub_from_registry(monkeypatch: pytest.Monke
     monkeypatch.setattr(rt.dr, "async_get", lambda _hass: FakeRegistry())
 
     info = rt._client_device_info(hass, "entry-2", "client-9", 7)
-    assert info["via_device_id"] == "resolved-hub-id"
+    fields = _device_info_fields(info)
+    assert fields["via_device_id"] == "resolved-hub-id"
     assert lookups == [(("bacnet_hub", "entry-2"), "entry-2")]
-    assert "via_device" not in info
+    assert "via_device" not in fields
 
     # Second call is served from the cache, no further registry lookups.
     rt._client_device_info(hass, "entry-2", "client-9", 7)
@@ -284,9 +318,10 @@ def test_client_device_info_without_hub_device_omits_link(monkeypatch: pytest.Mo
     monkeypatch.setattr(rt.dr, "async_get", lambda _hass: FakeRegistry())
 
     info = rt._client_device_info(hass, "entry-3", "client-1", 3)
-    assert info["identifiers"] == {("bacnet_hub", "client-1")}
-    assert "via_device_id" not in info
-    assert "via_device" not in info
+    fields = _device_info_fields(info)
+    assert fields["identifiers"] == {("bacnet_hub", "client-1")}
+    assert "via_device_id" not in fields
+    assert "via_device" not in fields
 
 
 def test_client_device_info_legacy_core_uses_via_device(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -297,5 +332,178 @@ def test_client_device_info_legacy_core_uses_via_device(monkeypatch: pytest.Monk
     rt._hub_device_id_set(hass, "entry-4", "hub-device-id")
 
     info = rt._client_device_info(hass, "entry-4", "client-1", 3)
-    assert info["via_device"] == ("bacnet_hub", "entry-4")
-    assert "via_device_id" not in info
+    fields = _device_info_fields(info)
+    assert fields["via_device"] == ("bacnet_hub", "entry-4")
+    assert "via_device_id" not in fields
+
+
+# --- reads through bacpypes3's own client code --------------------------------
+
+ADDRESS = "192.168.1.10"
+AI = "analog-input,0"
+
+
+def _stack_app(answer: Callable[[Any], Any]) -> tuple[Any, list[Any]]:
+    """A bacpypes3 Application without the network stack. Argument parsing,
+    request building and response decoding are bacpypes3's own; ``answer``
+    plays the device and every request that would go on the wire is kept."""
+    from bacpypes3.app import Application
+    from bacpypes3.vendor import get_vendor_info
+
+    app = Application.__new__(Application)
+    sent: list[Any] = []
+
+    async def _get_vendor_info(device_address: Any = None) -> Any:
+        return get_vendor_info(0)
+
+    async def _request(apdu: Any) -> Any:
+        sent.append(apdu)
+        return answer(apdu)
+
+    app.get_vendor_info = _get_vendor_info
+    app.request = _request
+    return app, sent
+
+
+def _analog_input_device(apdu: Any) -> Any:
+    """presentValue is 21.5, units are unknown to the device."""
+    from bacpypes3.apdu import (
+        Error,
+        ReadPropertyACK,
+        ReadPropertyMultipleACK,
+        ReadPropertyMultipleRequest,
+        ReadPropertyRequest,
+    )
+    from bacpypes3.basetypes import (
+        ErrorType,
+        ReadAccessResult,
+        ReadAccessResultElement,
+        ReadAccessResultElementChoice,
+    )
+
+    if isinstance(apdu, ReadPropertyMultipleRequest):
+        return ReadPropertyMultipleACK(
+            listOfReadAccessResults=[
+                ReadAccessResult(
+                    objectIdentifier=ObjectIdentifier(AI),
+                    listOfResults=[
+                        ReadAccessResultElement(
+                            propertyIdentifier="presentValue",
+                            readResult=ReadAccessResultElementChoice(
+                                propertyValue=BacAny(Real(21.5))
+                            ),
+                        ),
+                        ReadAccessResultElement(
+                            propertyIdentifier="units",
+                            readResult=ReadAccessResultElementChoice(
+                                propertyAccessError=ErrorType(
+                                    errorClass="property", errorCode="unknownProperty"
+                                )
+                            ),
+                        ),
+                    ],
+                )
+            ]
+        )
+    if isinstance(apdu, ReadPropertyRequest):
+        if apdu.propertyIdentifier == PropertyIdentifier.presentValue:
+            return ReadPropertyACK(
+                objectIdentifier=apdu.objectIdentifier,
+                propertyIdentifier=apdu.propertyIdentifier,
+                propertyValue=BacAny(Real(21.5)),
+            )
+        raise Error(service_choice=12, errorClass="property", errorCode="unknownProperty")
+    raise AssertionError(f"unexpected request: {apdu!r}")
+
+
+async def test_read_remote_properties_returns_device_values() -> None:
+    app, _ = _stack_app(_analog_input_device)
+
+    values = await _read_remote_properties(app, ADDRESS, AI, ["presentValue", "units"])
+
+    assert set(values) == {"presentValue", "units"}
+    assert float(values["presentValue"]) == pytest.approx(21.5)
+    assert values["units"] is None
+
+
+async def test_read_remote_properties_uses_one_read_property_multiple() -> None:
+    app, sent = _stack_app(_analog_input_device)
+
+    await _read_remote_properties(app, ADDRESS, AI, ["presentValue", "units"])
+
+    assert [type(apdu).__name__ for apdu in sent] == ["ReadPropertyMultipleRequest"]
+
+
+class FakeObjectListDevice:
+    """Serves a device's object list through both bacpypes3 client calls,
+    element-wise ``read_property(..., "objectList", array_index=n)`` and
+    ``read_object_list()``. ``fail_index`` (1-based) is an element the device
+    does not deliver; bacpypes3's read_object_list raises in that case."""
+
+    def __init__(self, objects: list[str], fail_index: int | None = None) -> None:
+        self.objects = [ObjectIdentifier(item) for item in objects]
+        self.fail_index = fail_index
+        self.targets: set[str] = set()
+
+    async def read_property(
+        self, address: str, objid: Any, prop: str, array_index: int | None = None
+    ) -> Any:
+        assert prop == "objectList"
+        self.targets.add(str(objid))
+        if array_index == 0:
+            return len(self.objects)
+        if array_index == self.fail_index:
+            raise TimeoutError
+        return self.objects[array_index - 1]
+
+    async def read_object_list(
+        self, address: str, device_identifier: Any, *, concurrency: int = 4
+    ) -> list[Any]:
+        self.targets.add(str(device_identifier))
+        if self.fail_index is not None:
+            raise TimeoutError
+        return list(self.objects)
+
+
+async def test_object_list_keeps_supported_point_objects_in_order() -> None:
+    device = FakeObjectListDevice(
+        [
+            "device,1031010",
+            "analog-input,0",
+            "network-port,1",
+            "binary-output,3",
+            "trend-log,1",
+            "multi-state-value,2",
+        ]
+    )
+
+    result = await _read_client_object_list(device, ADDRESS, 1031010)
+
+    assert result == [
+        ("analog-input", 0),
+        ("binary-output", 3),
+        ("multi-state-value", 2),
+    ]
+    assert device.targets == {"device,1031010"}
+
+
+async def test_object_list_is_capped_at_the_point_scan_limit() -> None:
+    device = FakeObjectListDevice(
+        [f"analog-input,{index}" for index in range(CLIENT_POINT_SCAN_LIMIT + 5)]
+    )
+
+    result = await _read_client_object_list(device, ADDRESS, 7)
+
+    assert len(result) == CLIENT_POINT_SCAN_LIMIT
+    assert result[-1] == ("analog-input", CLIENT_POINT_SCAN_LIMIT - 1)
+
+
+async def test_object_list_read_failure_is_raised_instead_of_a_partial_list() -> None:
+    """A partial list makes the point import flag the entries it lacks as
+    removed from the device."""
+    device = FakeObjectListDevice(
+        ["analog-input,0", "analog-input,1", "analog-input,2"], fail_index=2
+    )
+
+    with pytest.raises(TimeoutError):
+        await _read_client_object_list(device, ADDRESS, 7)
