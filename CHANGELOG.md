@@ -45,6 +45,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `DeviceInfo['via_device_id']` like a dictionary, which stops working in
   Home Assistant 2027.12. Client devices are now linked to the hub device
   without it; older Home Assistant versions keep working as before.
+- A change in the hub's options (for example switching on the bacpypes3
+  debug logging) could be saved without taking effect until the next
+  restart: the friendly-name sync at startup left a "skip the next reload"
+  marker behind whenever it found nothing to save, and that marker swallowed
+  the next real change.
 
 ## [2.4.1] - 2026-09-26
 
