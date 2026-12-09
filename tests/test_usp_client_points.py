@@ -1,0 +1,151 @@
+"""Regression suite for imported points: commandable points subscribe their
+priority array, the poll covers devices that decline it, and Home Assistant
+commands write presentValue at the configured priority."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from bacpypes3.apdu import Error
+
+import custom_components.bacnet_hub.client_point_entities as entities_module
+from custom_components.bacnet_hub.client_point_entities import (
+    BacnetClientPointNumber,
+    BacnetClientPointSensor,
+    BacnetClientPointSwitch,
+)
+from custom_components.bacnet_hub.const import DOMAIN
+
+ADDRESS = "192.168.1.10"
+BO_POINT = {
+    "point_key": "bo_2", "type_slug": "bo", "object_type": "binary-output", "object_instance": 2,
+    "object_identifier": "binary-output,2", "client_address": ADDRESS,
+    "has_priority_array": True, "present_value": 0,
+}
+AO_POINT = {
+    "point_key": "ao_3", "type_slug": "ao", "object_type": "analog-output", "object_instance": 3,
+    "object_identifier": "analog-output,3", "client_address": ADDRESS,
+    "has_priority_array": True, "present_value": 20.0,
+}
+AI_POINT = {
+    "point_key": "ai_1", "type_slug": "ai", "object_type": "analog-input", "object_instance": 1,
+    "object_identifier": "analog-input,1", "client_address": ADDRESS,
+    "has_priority_array": False, "present_value": 21.5,
+}
+
+
+class FakeApp:
+    def __init__(self) -> None:
+        self._hub_cov_contexts: dict[Any, Any] = {}
+        self.writes: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+
+    async def write_property(self, *args: Any, **kwargs: Any) -> None:
+        self.writes.append((args, kwargs))
+
+
+def _hass(app: FakeApp, point: dict[str, Any]) -> SimpleNamespace:
+    return SimpleNamespace(
+        data={
+            DOMAIN: {
+                "client_point_cache": {"entry1": {"client_5": {point["point_key"]: dict(point)}}},
+                "servers": {"entry1": SimpleNamespace(app=app, instance=8123)},
+            }
+        }
+    )
+
+
+@pytest.fixture
+def runtime(monkeypatch) -> SimpleNamespace:
+    """Stub the network side of COV registration and record what the entity
+    asks for; the entity logic under test stays real."""
+    recorded = SimpleNamespace(properties=[], declined={}, tasks=0)
+
+    async def _open_context(app: Any, **kwargs: Any) -> tuple[Any, None]:
+        return SimpleNamespace(issue_confirmed_notifications=True), None
+
+    async def _open_property(context: Any, property_name: str) -> BaseException | None:
+        recorded.properties.append(property_name)
+        return recorded.declined.get(property_name)
+
+    def _task(hass: Any, coro: Any, **kwargs: Any) -> None:
+        recorded.tasks += 1
+        coro.close()
+
+    monkeypatch.setattr(entities_module, "_open_cov_subscription_context", _open_context)
+    monkeypatch.setattr(entities_module, "_open_cov_property_subscription", _open_property)
+    monkeypatch.setattr(entities_module, "create_logged_task", _task)
+    monkeypatch.setattr(entities_module, "async_dispatcher_send", lambda *a, **k: None)
+    monkeypatch.setattr(entities_module, "async_call_later", lambda *a, **k: lambda: None)
+    monkeypatch.setattr(entities_module, "_entry_write_priority", lambda hass, entry_id: 10)
+    return recorded
+
+
+async def test_commandable_point_subscribes_its_priority_array(runtime) -> None:
+    entity = BacnetClientPointSwitch(_hass(FakeApp(), BO_POINT), "entry1", "client_5", 5, "bo_2")
+
+    await entity._async_register_cov()
+
+    assert runtime.properties == ["priorityArray"]
+    assert entity._cov_covers_priority_properties()
+
+
+async def test_point_without_priority_array_subscribes_no_property(runtime) -> None:
+    entity = BacnetClientPointSensor(_hass(FakeApp(), AI_POINT), "entry1", "client_5", 5, "ai_1")
+
+    await entity._async_register_cov()
+
+    assert entity._cov_registered
+    assert runtime.properties == []
+
+
+async def test_priority_poll_covers_a_declined_priority_array_subscription(runtime) -> None:
+    runtime.declined["priorityArray"] = Error(
+        service_choice=28, errorClass="property", errorCode="notCovProperty"
+    )
+    entity = BacnetClientPointSwitch(_hass(FakeApp(), BO_POINT), "entry1", "client_5", 5, "bo_2")
+    await entity._async_register_cov()
+    tasks_before = runtime.tasks
+
+    entity._handle_priority_poll(None)
+
+    assert not entity._cov_covers_priority_properties()
+    assert runtime.tasks == tasks_before + 1  # the priorityArray re-read
+
+
+async def test_priority_poll_is_skipped_while_cov_covers_the_priority_array(runtime) -> None:
+    entity = BacnetClientPointSwitch(_hass(FakeApp(), BO_POINT), "entry1", "client_5", 5, "bo_2")
+    await entity._async_register_cov()
+    tasks_before = runtime.tasks
+
+    entity._handle_priority_poll(None)
+
+    assert runtime.tasks == tasks_before
+
+
+@pytest.mark.parametrize(("command", "written"), [("async_turn_on", 1), ("async_turn_off", 0)])
+async def test_switch_commands_write_at_the_configured_priority(
+    runtime, command: str, written: int
+) -> None:
+    app = FakeApp()
+    entity = BacnetClientPointSwitch(_hass(app, BO_POINT), "entry1", "client_5", 5, "bo_2")
+
+    await getattr(entity, command)()
+
+    [(args, kwargs)] = app.writes
+    assert args[:4] == (ADDRESS, "binary-output,2", "presentValue", written)
+    assert kwargs.get("priority") == 10
+    assert kwargs.get("array_index") is None
+
+
+async def test_number_writes_at_the_configured_priority(runtime) -> None:
+    app = FakeApp()
+    entity = BacnetClientPointNumber(_hass(app, AO_POINT), "entry1", "client_5", 5, "ao_3")
+
+    await entity.async_set_native_value(22.5)
+
+    [(args, kwargs)] = app.writes
+    assert args[:4] == (ADDRESS, "analog-output,3", "presentValue", 22.5)
+    assert kwargs.get("priority") == 10
+    assert kwargs.get("array_index") is None
