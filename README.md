@@ -146,6 +146,20 @@ polled every 30 seconds, so a change to the priority array that does not
 change the value itself can take up to 30 seconds to show. The relinquish
 default is read at import and after every write from Home Assistant.
 
+### Requests and unreachable devices
+
+The hub sends at most 4 background requests (import, polling, COV
+subscriptions) and 16 requests in total to one device at a time; writes and
+the read-backs of your commands go first. This limits only how many
+requests are open at once, not how many points are imported.
+
+A request the device does not answer ends after about 12 s, when BACnet's
+own transaction handling has tried four times (every 3 s). The hub then
+treats the device as silent for 30 seconds: background requests to it fail
+at once instead of waiting 12 s each, until any packet from the device
+arrives, for example its `I-Am`. Writes, releases and out-of-service changes
+are always sent.
+
 ### Point status attributes
 
 Every imported point carries the status flags of its object in the
@@ -308,6 +322,11 @@ The hub device and every discovered controller provide diagnostic sensors
 with the BACnet device properties (object name, description, model, firmware,
 vendor, system status) and the network settings (IP address, subnet mask, MAC
 address).
+
+**Download diagnostics** on the integration's page adds the request queue per
+device (open and queued requests, silent state, counters), the COV state of
+every imported point and the property subscriptions a device declined.
+Devices are listed by instance number; the file contains no addresses.
 
 ## Limitations
 

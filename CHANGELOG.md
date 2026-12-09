@@ -6,7 +6,42 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Diagnostics download for the hub: the request queue per device, the COV
+  state of every imported point and the property subscriptions a device
+  declined. Devices appear under their instance number; addresses are left
+  out.
+
 ### Fixed
+
+- Requests to a device were all sent at once; with 256 of them open,
+  bacpypes3 stops the whole of Home Assistant. Each device now gets at most
+  4 background requests (import, polling, COV subscriptions) and 16
+  requests in total at a time, and writes and read-backs of commands go
+  first.
+- A request the hub stopped waiting for lost its invoke ID while bacpypes3
+  kept resending it, so a late answer could be taken for the answer to a
+  newer request. A request now keeps its invoke ID until bacpypes3 ends it.
+- Removing the points of a device that had gone offline (reload, unload)
+  waited about 10 s per point for the COV cancellation. Once a device has
+  left a request unanswered, further background requests to it fail at
+  once.
+- A COV notification or read-back updated every entity of the device; now
+  only the entity of the changed point is updated.
+- A device reached through its I-Am and through the rescan at the same
+  time was imported twice in parallel. Each device is now processed once at
+  a time.
+- Replaying the devices known from the last start held up the setup of the
+  sensor platform; it now runs in the background.
+- A point import that failed transiently was retried about every 10 s. The
+  retry now backs off per device from 10 s to 15 minutes. A newly found
+  device whose object list could not be read is retried the same way
+  instead of waiting for the next rescan.
+- A BACnet subscriber that rejected or missed a confirmed COV notification
+  from the hub caused an exception in a bacpypes3 callback. This is now
+  logged on debug level, and only the newest pending notification per
+  object is kept.
 
 - A write, release or `set_out_of_service` that the device refused ended
   in an unhandled bacpypes3 exception instead of an error message, and with
@@ -40,6 +75,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A write to a device that does not answer now fails after about 12 s
   instead of 2.5 s (APDU timeout 3 s, three retries), so no resend of it
   is left over.
+- Reads and COV requests to a device that does not answer now also end
+  after about 12 s, when bacpypes3 stops resending them, instead of after
+  2.5 s or 10 s. The hub then treats the device as silent for 30 s: further
+  background requests fail at once until any packet from the device
+  arrives. Writes, releases and out-of-service changes are always sent.
 - Writes from the BACnet side to Home Assistant are logged on debug level
   instead of info. Failed writes to a device are logged as warnings with
   the object and the device's reason, without values.
