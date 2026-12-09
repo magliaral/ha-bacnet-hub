@@ -8,13 +8,17 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from bacpypes3.apdu import Error
+from bacpypes3.apdu import AbortPDU, AbortReason, Error, RejectPDU, RejectReason
 
 import custom_components.bacnet_hub.client_point_entities as entities_module
 from custom_components.bacnet_hub.client_point_entities import (
     BacnetClientPointNumber,
     BacnetClientPointSensor,
     BacnetClientPointSwitch,
+)
+from custom_components.bacnet_hub.client_runtime import (
+    _client_cov_unsupported,
+    _cov_unsupported_key,
 )
 from custom_components.bacnet_hub.const import DOMAIN
 
@@ -112,6 +116,32 @@ async def test_priority_poll_covers_a_declined_priority_array_subscription(runti
 
     assert not entity._cov_covers_priority_properties()
     assert runtime.tasks == tasks_before + 1  # the priorityArray re-read
+
+
+@pytest.mark.parametrize(
+    ("error", "remembered"),
+    [
+        (Error(service_choice=28, errorClass="services", errorCode="optionalFunctionalityNotSupported"), True),
+        (RejectPDU(1, RejectReason.unrecognizedService), True),
+        (Error(service_choice=28, errorClass="property", errorCode="notCovProperty"), True),
+        (Error(service_choice=28, errorClass="resources", errorCode="noSpaceToAddListElement"), False),
+        (Error(service_choice=28, errorClass="object", errorCode="unknownObject"), False),
+        (AbortPDU(True, 1, AbortReason.preemptedByHigherPriorityTask), False),
+        (TimeoutError(), False),
+    ],
+)
+async def test_only_a_refusal_marks_the_property_subscription_unsupported(
+    runtime, error: BaseException, remembered: bool
+) -> None:
+    """A full COV table, a missing object or silence is retried on the next
+    registration; only a refusal is remembered for the object type."""
+    runtime.declined["priorityArray"] = error
+    entity = BacnetClientPointSwitch(_hass(FakeApp(), BO_POINT), "entry1", "client_5", 5, "bo_2")
+
+    await entity._async_register_cov()
+
+    unsupported = _client_cov_unsupported(entity.hass, "entry1", "client_5")
+    assert (_cov_unsupported_key("binary-output,2", "priorityArray") in unsupported) is remembered
 
 
 async def test_priority_poll_is_skipped_while_cov_covers_the_priority_array(runtime) -> None:

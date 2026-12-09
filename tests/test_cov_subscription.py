@@ -45,7 +45,8 @@ class _Rejected(ErrorRejectAbortNack):
 
 
 class FakeApp:
-    """Records requests and answers them from a queue (None = SimpleAck)."""
+    """Records requests and answers them from a queue (None = SimpleAck);
+    error answers are raised, as bacpypes3 0.1.1 does."""
 
     def __init__(self, responses: list[Any] | None = None) -> None:
         self._hub_cov_contexts: dict[Any, Any] = {}
@@ -54,7 +55,10 @@ class FakeApp:
 
     async def request(self, apdu: Any) -> Any:
         self.requests.append(apdu)
-        return self.responses.pop(0) if self.responses else None
+        response = self.responses.pop(0) if self.responses else None
+        if isinstance(response, BaseException):
+            raise response
+        return response
 
 
 def _key(pid: int = 8123, oid: str = OID) -> tuple[Any, int, Any]:
@@ -298,6 +302,27 @@ async def test_confirmed_notification_is_routed_by_object_and_acked() -> None:
     assert len(app.responses) == 1 and isinstance(app.responses[0], SimpleAckPDU)
 
 
+async def test_notification_before_the_subscribe_ack_reaches_the_context() -> None:
+    """F4: a device may send the first notification before it acknowledges
+    the SubscribeCOV; it must find the context instead of being refused."""
+    app = _hub_app()
+
+    async def _request(apdu: Any) -> None:
+        await app.do_ConfirmedCOVNotificationRequest(
+            _notification(ConfirmedCOVNotificationRequest)
+        )
+
+    app.request = _request
+
+    context, err = await _open_cov_subscription_context(
+        app, address=ADDRESS, object_identifier=OID, process_id=8123, lifetime=600
+    )
+
+    assert err is None and context is not None
+    assert context.queue.qsize() == 1
+    assert len(app.responses) == 1 and isinstance(app.responses[0], SimpleAckPDU)
+
+
 async def test_unconfirmed_notification_is_routed_without_ack() -> None:
     app = _hub_app()
     ctx = CovObjectSubscription(app, Address(ADDRESS), ObjectIdentifier(OID), 8123, False, 600)
@@ -431,20 +456,38 @@ async def test_object_aexit_cancels_property_subscriptions_first() -> None:
         assert req.monitoredPropertyIdentifier is not None
 
 
-class RaisingApp(FakeApp):
-    """Like FakeApp, but raises error responses the way bacpypes3 does."""
+async def test_object_is_cancelled_when_a_property_cancel_is_not_answered(monkeypatch) -> None:
+    import custom_components.bacnet_hub.client_runtime as runtime
 
-    async def request(self, apdu: Any) -> Any:
-        response = await super().request(apdu)
-        if isinstance(response, BaseException):
-            raise response
-        return response
+    app = FakeApp()
+    context = await _object_context(app)
+    assert await _open_cov_property_subscription(context, "priorityArray") is None
+    app.requests.clear()
+    answer = app.request
+
+    async def _property_cancel_unanswered(apdu: Any) -> Any:
+        if type(apdu).__name__ == "SubscribeCOVPropertyRequest":
+            app.requests.append(apdu)
+            await asyncio.Event().wait()
+        return await answer(apdu)
+
+    monkeypatch.setattr(runtime, "CLIENT_COV_REQUEST_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(app, "request", _property_cancel_unanswered)
+
+    outcome = await context.__aexit__(None, None, None)
+
+    assert isinstance(outcome, TimeoutError)
+    assert [type(r).__name__ for r in app.requests] == [
+        "SubscribeCOVPropertyRequest",
+        "SubscribeCOVRequest",
+    ]
+    assert app._hub_cov_contexts == {}
 
 
 async def test_aexit_returns_raised_cancel_error() -> None:
     # A device that dropped the object answers the cancel with unknown-object;
     # bacpypes3 raises it, which must not escape the entity teardown.
-    app = RaisingApp()
+    app = FakeApp()
     context = await _object_context(app)
     assert await _open_cov_property_subscription(context, "priorityArray") is None
     app.responses = [_Rejected(), _Rejected()]

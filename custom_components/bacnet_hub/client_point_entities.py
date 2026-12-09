@@ -647,60 +647,32 @@ class BacnetClientPointEntityBase(BacnetClientPointBase):
                 pass
         self._cov_task = None
         if self._cov_context is not None:
-            await self._async_cleanup_cov_context(
-                self._cov_context, call_aexit=True, final=final
-            )
+            await self._async_cleanup_cov_context(self._cov_context, final=final)
         self._cov_context = None
         self._cov_property_active = set()
         self._cov_registered = False
 
-    async def _async_cleanup_cov_context(
-        self, context_obj: Any, *, call_aexit: bool, final: bool = False
-    ) -> None:
-        if context_obj is None:
+    async def _async_cleanup_cov_context(self, context_obj: Any, *, final: bool = False) -> None:
+        """Cancel the subscription on the device.
+
+        __aexit__ returns the device's error response instead of raising.
+        """
+        try:
+            outcome: Any = await context_obj.__aexit__(None, None, None)
+        except Exception as err:
+            outcome = err
+        if outcome is None:
             return
-
-        if call_aexit:
-            # __aexit__ sends the cancel request and returns the device's
-            # error response instead of raising.
-            outcome: Any = None
-            try:
-                outcome = await context_obj.__aexit__(None, None, None)
-            except asyncio.CancelledError:
-                raise
-            except Exception as err:
-                outcome = err
-            if outcome is not None:
-                # unknown-object: the device dropped the object and with it
-                # the subscription, so there is nothing left to warn about.
-                gone = classify(outcome) is FailureKind.MISSING
-                log = _LOGGER.warning if final and not gone else _LOGGER.debug
-                log(
-                    "COV cancel for %s not accepted (%s); the device keeps the "
-                    "subscription until its lease expires",
-                    self._point_key,
-                    outcome,
-                )
-
-        # bacpypes3 is pinned in manifest.json. Its SubscriptionContextManager
-        # (bacpypes3.service.cov) keeps exactly these two refresh artifacts,
-        # which can outlive a failed or abandoned context.
-        handle = getattr(context_obj, "refresh_subscription_handle", None)
-        if handle is not None:
-            try:
-                handle.cancel()
-            except Exception:
-                pass
-
-        task = getattr(context_obj, "refresh_subscription_task", None)
-        if isinstance(task, asyncio.Task) and not task.done():
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
-            except Exception:
-                pass
+        # unknown-object: the device dropped the object and with it the
+        # subscription, so there is nothing left to warn about.
+        gone = classify(outcome) is FailureKind.MISSING
+        log = _LOGGER.warning if final and not gone else _LOGGER.debug
+        log(
+            "COV cancel for %s not accepted (%s); the device keeps the "
+            "subscription until its lease expires",
+            self._point_key,
+            outcome,
+        )
 
     async def _async_register_cov(self) -> None:
         point = self._get_point()
@@ -836,18 +808,21 @@ class BacnetClientPointEntityBase(BacnetClientPointBase):
                     if err is None:
                         active.add(property_name)
                         continue
-                    if isinstance(err, ErrorRejectAbortNack):
-                        # Only an explicit answer proves the device cannot do
-                        # it; a timeout is retried on the next registration.
+                    kind = classify(err)
+                    no_answer = kind is FailureKind.NO_ANSWER
+                    if kind in (FailureKind.UNSUPPORTED, FailureKind.REJECTED):
+                        # Only a refusal proves the device cannot do it; a
+                        # timeout, a full COV table or a missing object is
+                        # retried on the next registration.
                         unsupported.add(key)
                     _LOGGER.info(
                         "Device %s %s SubscribeCOVProperty %s for %s objects (%s); "
                         "falling back to polling for it",
                         address,
-                        "did not answer" if isinstance(err, TimeoutError) else "declined",
+                        "did not answer" if no_answer else "declined",
                         property_name,
                         key.split(":", 1)[0],
-                        err if not isinstance(err, TimeoutError) else "no response",
+                        "no response" if isinstance(err, TimeoutError) else err,
                     )
             self._cov_property_active = active
             _LOGGER.debug(

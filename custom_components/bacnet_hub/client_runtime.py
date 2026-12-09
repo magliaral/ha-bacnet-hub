@@ -429,19 +429,19 @@ async def _cov_request(app: Any, request: Any, timeout: float | None = None) -> 
     return await asyncio.wait_for(app.request(request), timeout=timeout)
 
 
-async def _cov_cancel_request(app: Any, request: Any) -> ErrorRejectAbortNack | None:
-    """Send a COV cancellation; returns the device's error instead of raising.
+async def _cov_cancel_request(app: Any, request: Any) -> BaseException | None:
+    """Send a COV cancellation; returns the device's error or the timeout
+    instead of raising.
 
     bacpypes3 raises an Error/Reject/Abort answer (a BaseException), which
     would escape the entity's teardown; a device that no longer knows the
-    object answers unknown-object here.
+    object answers unknown-object here. A cancel that is not answered must
+    not keep the object subscription from being cancelled as well.
     """
     try:
-        response = await _cov_request(app, request)
-    except ErrorRejectAbortNack as err:
+        await _cov_request(app, request)
+    except (ErrorRejectAbortNack, TimeoutError) as err:
         return err
-    if isinstance(response, ErrorRejectAbortNack):
-        return response
     return None
 
 
@@ -1343,8 +1343,9 @@ class CovObjectSubscription(SubscriptionContextManager):
     force a distinct process id per monitored object. The hub shares one
     process id across all of its subscriptions, so contexts are registered in
     the app's ``_hub_cov_contexts`` instead and HubApp dispatches incoming
-    notifications by the full triple. Renewal (``refresh_subscription``) and
-    value decoding (``get_value``) are inherited from bacpypes3.
+    notifications by the full triple. Subscribing and renewal
+    (``refresh_subscription``) are the hub's own, without bacpypes3's refresh
+    timer; value decoding (``get_value``) is inherited.
     """
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -1375,10 +1376,16 @@ class CovObjectSubscription(SubscriptionContextManager):
                 _LOGGER.debug(
                     "Closing stale COV context %s failed", self.registry_key, exc_info=True
                 )
-        # The subscribe request goes out before the context is registered;
-        # on failure nothing is left behind (no handle, no registry entry).
-        await self.refresh_subscription()
+        # Registered before the request goes out: a device may send the first
+        # notification before its acknowledgement arrives. On failure the
+        # entry is withdrawn again.
         registry[self.registry_key] = self
+        try:
+            await self.refresh_subscription()
+        except BaseException:
+            if registry.get(self.registry_key) is self:
+                del registry[self.registry_key]
+            raise
         return self
 
     async def refresh_subscription(self) -> None:
@@ -1394,19 +1401,15 @@ class CovObjectSubscription(SubscriptionContextManager):
             lifetime=self.lifetime,
             destination=self.address,
         )
-        response = await _cov_request(self.app, request)
-        if isinstance(response, ErrorRejectAbortNack):
-            raise response
+        await _cov_request(self.app, request)
 
-    async def __aexit__(self, *exc_details: Any) -> ErrorRejectAbortNack | None:
-        """Cancel the subscription; returns the device's error response, if any."""
-        if self.refresh_subscription_handle:
-            self.refresh_subscription_handle.cancel()
-            self.refresh_subscription_handle = None
+    async def __aexit__(self, *exc_details: Any) -> BaseException | None:
+        """Cancel the subscription; returns the device's error response or the
+        timeout, if any."""
         registry = _hub_cov_registry(self.app)
         if registry is not None and registry.get(self.registry_key) is self:
             del registry[self.registry_key]
-        first_error: ErrorRejectAbortNack | None = None
+        first_error: BaseException | None = None
         for property_subscription in list(self.property_subscriptions):
             outcome = await property_subscription.__aexit__(*exc_details)
             if outcome is not None and first_error is None:
@@ -1473,11 +1476,9 @@ class CovPropertySubscription(SubscriptionContextManager):
             monitoredPropertyIdentifier=self._property_reference(),
             destination=self.address,
         )
-        response = await _cov_request(self.app, request)
-        if isinstance(response, ErrorRejectAbortNack):
-            raise response
+        await _cov_request(self.app, request)
 
-    async def __aexit__(self, *exc_details: Any) -> ErrorRejectAbortNack | None:
+    async def __aexit__(self, *exc_details: Any) -> BaseException | None:
         if exc_details and exc_details != (None, None, None):
             return None
         # Cancellation form (clause 13.15.1): no lifetime, no
@@ -1510,9 +1511,7 @@ async def _open_cov_property_subscription(
     )
     try:
         await subscription.__aenter__()
-    except asyncio.CancelledError:
-        raise
-    except BaseException as err:  # ErrorRejectAbortNack is a BaseException
+    except (ErrorRejectAbortNack, Exception) as err:
         return err
     context.property_subscriptions.append(subscription)
     return None
@@ -1545,8 +1544,6 @@ async def _open_cov_subscription_context(
         try:
             await context.__aenter__()
             return context, None
-        except asyncio.CancelledError:
-            raise
         except ErrorRejectAbortNack as err:
             last_err = err
             if confirmed:
@@ -1558,7 +1555,7 @@ async def _open_cov_subscription_context(
                 )
                 continue
             break
-        except BaseException as err:
+        except Exception as err:
             last_err = err
             break
 
@@ -1566,23 +1563,14 @@ async def _open_cov_subscription_context(
 
 
 async def _async_refresh_cov_subscription(context: Any) -> None:
-    """Renew a subscription in place (same process id and monitored object).
+    """Renew a subscription in place (same process id and monitored object),
+    including its property subscriptions.
 
-    bacpypes3 arms its own refresh timer after every successful request
-    without cancelling the previous one and never reports a failed refresh.
-    The hub owns the schedule instead: both the old and the newly armed
-    handle are cancelled here. Raises ErrorRejectAbortNack (or the request's
-    timeout error) when the device declines the renewal.
+    The hub owns the renewal schedule; the contexts override bacpypes3's
+    ``refresh_subscription``, so no bacpypes3 refresh timer exists. Raises
+    the device's ErrorRejectAbortNack or TimeoutError when the renewal fails.
     """
-    handle = getattr(context, "refresh_subscription_handle", None)
-    if handle is not None:
-        handle.cancel()
-        context.refresh_subscription_handle = None
     await context.refresh_subscription()
-    handle = getattr(context, "refresh_subscription_handle", None)
-    if handle is not None:
-        handle.cancel()
-        context.refresh_subscription_handle = None
     for property_subscription in list(getattr(context, "property_subscriptions", ())):
         await property_subscription.refresh_subscription()
 
