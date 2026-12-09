@@ -4,6 +4,7 @@ import asyncio
 import logging
 from typing import Any, Dict, List
 
+from bacpypes3.apdu import ErrorRejectAbortNack
 from homeassistant.components.sensor import SensorEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
@@ -208,9 +209,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
             object_list, object_list_complete = await _read_client_object_list(
                 app, address, instance
             )
-        except asyncio.CancelledError:
-            raise
-        except BaseException:
+        except (ErrorRejectAbortNack, Exception):
             _LOGGER.debug(
                 "Client object-list read failed for %s (%s)",
                 instance,
@@ -288,9 +287,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
                         object_type,
                         int(object_instance),
                     )
-                except asyncio.CancelledError:
-                    raise
-                except BaseException:
+                except (ErrorRejectAbortNack, Exception):
                     return None
             point_key = str(point.get("point_key") or default_point_key).strip()
             if not point_key:
@@ -425,8 +422,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
                 only_new=not should_force_point_refresh,
             )
             new_entities.extend(imported_point_entities)
-        except asyncio.CancelledError:
-            raise
         except _ClientPointImportTransientError:
             async_dispatcher_send(
                 hass,
@@ -438,7 +433,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
                 instance,
                 latest_address,
             )
-        except BaseException:
+        except (ErrorRejectAbortNack, Exception):
             _LOGGER.debug(
                 "Client point import failed for %s (%s)",
                 instance,
@@ -481,9 +476,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
                 continue
             try:
                 await _process_client_iam(int(instance), str(address))
-            except asyncio.CancelledError:
-                raise
-            except BaseException:
+            except (ErrorRejectAbortNack, Exception):
                 _LOGGER.debug(
                     "Applying cached I-Am failed for %s (%s)",
                     instance,
@@ -563,9 +556,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
             async with sem:
                 try:
                     await _process_client_iam(int(client_instance), str(client_address))
-                except asyncio.CancelledError:
-                    raise
-                except BaseException:
+                except (ErrorRejectAbortNack, Exception):
                     _LOGGER.debug(
                         "Periodic client scan processing failed for %s (%s)",
                         client_instance,
@@ -641,9 +632,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
         await asyncio.sleep(5)
         try:
             await _scan_and_add_new_clients()
-        except asyncio.CancelledError:
-            raise
-        except BaseException:
+        except (ErrorRejectAbortNack, Exception):
             _LOGGER.debug("Initial client refresh failed", exc_info=True)
 
     _start_bg_task(_initial_client_refresh())

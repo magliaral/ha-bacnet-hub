@@ -1100,9 +1100,7 @@ async def _read_remote_properties(
         # next object identifier, ...
         try:
             raw = await asyncio.wait_for(rpm(address, [objid, unique_props]), timeout=timeout)
-        except asyncio.CancelledError:
-            raise
-        except BaseException:
+        except (ErrorRejectAbortNack, Exception):
             raw = None
         mapped = _map_rpm_result(raw, unique_props)
         if mapped is not None:
@@ -1121,9 +1119,7 @@ async def _read_remote_properties(
                 prop,
                 timeout=CLIENT_READ_TIMEOUT_SECONDS,
             )
-        except asyncio.CancelledError:
-            raise
-        except BaseException:
+        except (ErrorRejectAbortNack, Exception):
             result[prop] = None
     return result
 
@@ -1138,9 +1134,7 @@ async def _read_remote_property_any_objid(
     for objid in objids:
         try:
             return await _read_remote_property(app, address, objid, prop)
-        except asyncio.CancelledError:
-            raise
-        except BaseException as err:
+        except (ErrorRejectAbortNack, Exception) as err:
             last_err = err
             continue
     if last_err:
@@ -1603,13 +1597,9 @@ async def _read_object_list_elements(
     """
 
     async def _element(index: int) -> Any:
-        value = await _read_remote_property(
+        return await _read_remote_property(
             app, address, device_obj, "objectList", array_index=index
         )
-        # bacpypes3's read_property may return an Error/Reject/Abort
-        if isinstance(value, ErrorRejectAbortNack):
-            raise value
-        return value
 
     length = _to_int(await _element(0))
     if length is None or length < 0:
@@ -1796,9 +1786,7 @@ async def _read_client_runtime(
     async def read_device(prop: str) -> Any:
         try:
             return await _read_remote_property(app, address, device_obj, prop)
-        except asyncio.CancelledError:
-            raise
-        except BaseException:
+        except (ErrorRejectAbortNack, Exception):
             return None
 
     async def read_network(prop: str, inst: int) -> Any:
@@ -1809,9 +1797,7 @@ async def _read_client_runtime(
                 [f"network-port,{inst}", f"networkPort,{inst}"],
                 prop,
             )
-        except asyncio.CancelledError:
-            raise
-        except BaseException:
+        except (ErrorRejectAbortNack, Exception):
             return None
 
     probe_object_name = _safe_text(await read_device("objectName"))
@@ -1878,9 +1864,7 @@ async def _read_client_runtime(
                     if inst is not None:
                         network_port_instance = int(inst)
                         break
-        except asyncio.CancelledError:
-            raise
-        except BaseException:
+        except (ErrorRejectAbortNack, Exception):
             pass
         net_object_identifier = await read_network("objectIdentifier", network_port_instance)
     has_network_object = net_object_identifier is not None
@@ -2150,9 +2134,7 @@ async def _refresh_client_cache(
                     resolved_address,
                     network_port_instance_hint=hint,
                 )
-            except asyncio.CancelledError:
-                raise
-            except BaseException:
+            except (ErrorRejectAbortNack, Exception):
                 _LOGGER.debug(
                     "Client runtime read failed for %s (%s)",
                     client_instance,

@@ -281,9 +281,7 @@ class BacnetClientPointBase:
             else:
                 value = await _read_remote_property(app, address, objid, "presentValue")
                 updates = {"present_value": value}
-        except asyncio.CancelledError:
-            raise
-        except Exception:
+        except (ErrorRejectAbortNack, Exception):
             _LOGGER.debug(
                 "presentValue read-back failed for %s", self._point_key, exc_info=True
             )
@@ -888,9 +886,7 @@ class BacnetClientPointEntityBase(BacnetClientPointBase):
                 return
             try:
                 await _async_refresh_cov_subscription(context)
-            except asyncio.CancelledError:
-                raise
-            except BaseException as err:  # ErrorRejectAbortNack is a BaseException
+            except (ErrorRejectAbortNack, Exception) as err:
                 _LOGGER.debug(
                     "COV renewal for %s failed (%s); re-subscribing",
                     self._point_key,
