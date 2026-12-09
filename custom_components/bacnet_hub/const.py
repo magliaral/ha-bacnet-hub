@@ -9,9 +9,6 @@ DEFAULT_NAME = "BACnet Hub"
 # hass.data[DOMAIN] key mapping entity_id -> live client point entity, used by
 # the bacnet_hub.release service to resolve its targets across platforms.
 KEY_CLIENT_POINT_ENTITIES = "client_point_entities"
-# hass.data[DOMAIN] key holding per-entry, per-client semaphores that cap
-# concurrent SubscribeCOV requests.
-KEY_CLIENT_COV_SUBSCRIBE_SEM = "client_cov_subscribe_sem"
 # hass.data[DOMAIN] key holding, per entry and client, the
 # "<object-type>:<property>" pairs a device declined or never answered for
 # SubscribeCOVProperty; they are not requested again until the next start.

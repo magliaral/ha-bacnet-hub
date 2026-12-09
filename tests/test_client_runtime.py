@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import asyncio
-from types import SimpleNamespace
 from typing import Any, Callable
 
 import pytest
@@ -26,7 +24,6 @@ from custom_components.bacnet_hub.client_runtime import (
     _read_client_object_list,
     _read_remote_properties,
     _read_remote_property,
-    _transaction_seconds,
     _write_client_point_present_value,
 )
 
@@ -239,13 +236,14 @@ async def test_unanswered_write_is_reported_without_repeating_it() -> None:
     app = FakeApp()
 
     async def _silent(*args: Any, **kwargs: Any) -> None:
+        # the throttle's watchdog ends a transaction bacpypes3 never ends
         app.calls.append((args, kwargs))
-        await asyncio.Event().wait()
+        raise TimeoutError
 
     app.write_property = _silent
     with pytest.raises(HomeAssistantError) as excinfo:
         await _write_client_point_present_value(
-            app, "192.168.1.10", "analogOutput", 3, 1.0, priority=8, timeout=0.01
+            app, "192.168.1.10", "analogOutput", 3, 1.0, priority=8
         )
 
     assert excinfo.value.translation_key == "write_no_answer"
@@ -277,18 +275,6 @@ async def test_value_the_property_type_rejects_is_reported() -> None:
     }
     assert "warm" not in str(excinfo.value)
     assert len(app.calls) == 1
-
-
-@pytest.mark.parametrize(
-    ("device", "seconds"),
-    [
-        (SimpleNamespace(apduTimeout=3000, numberOfApduRetries=3), 12.0),
-        (SimpleNamespace(apduTimeout=6000, numberOfApduRetries=0), 6.0),
-        (None, 12.0),  # bacpypes3's defaults
-    ],
-)
-def test_transaction_lasts_apdu_timeout_times_tries(device: Any, seconds: float) -> None:
-    assert _transaction_seconds(SimpleNamespace(device_object=device)) == seconds
 
 
 async def test_value_quoted_by_an_encoding_error_stays_out_of_the_warning(caplog) -> None:

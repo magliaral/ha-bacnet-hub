@@ -13,6 +13,8 @@ from typing import Any
 
 import pytest
 from bacpypes3.apdu import (
+    AbortPDU,
+    AbortReason,
     ConfirmedCOVNotificationRequest,
     ErrorRejectAbortNack,
     SimpleAckPDU,
@@ -32,6 +34,7 @@ from custom_components.bacnet_hub.client_runtime import (
     _cov_process_identifier,
     _open_cov_subscription_context,
 )
+from custom_components.bacnet_hub.protocol.errors import FailureKind, classify
 from custom_components.bacnet_hub.server import HubApp
 
 ADDRESS = "192.168.1.10"
@@ -457,8 +460,6 @@ async def test_object_aexit_cancels_property_subscriptions_first() -> None:
 
 
 async def test_object_is_cancelled_when_a_property_cancel_is_not_answered(monkeypatch) -> None:
-    import custom_components.bacnet_hub.client_runtime as runtime
-
     app = FakeApp()
     context = await _object_context(app)
     assert await _open_cov_property_subscription(context, "priorityArray") is None
@@ -468,15 +469,14 @@ async def test_object_is_cancelled_when_a_property_cancel_is_not_answered(monkey
     async def _property_cancel_unanswered(apdu: Any) -> Any:
         if type(apdu).__name__ == "SubscribeCOVPropertyRequest":
             app.requests.append(apdu)
-            await asyncio.Event().wait()
+            raise _no_response()
         return await answer(apdu)
 
-    monkeypatch.setattr(runtime, "CLIENT_COV_REQUEST_TIMEOUT_SECONDS", 0.05)
     monkeypatch.setattr(app, "request", _property_cancel_unanswered)
 
     outcome = await context.__aexit__(None, None, None)
 
-    assert isinstance(outcome, TimeoutError)
+    assert classify(outcome) is FailureKind.NO_ANSWER
     assert [type(r).__name__ for r in app.requests] == [
         "SubscribeCOVPropertyRequest",
         "SubscribeCOVRequest",
@@ -594,34 +594,40 @@ async def test_debug_option_shows_which_property_a_read_asks_for(caplog) -> None
 # --- silent devices ---------------------------------------------------------
 
 
+def _no_response() -> AbortPDU:
+    """What bacpypes3 raises once it gives up on an unanswered request."""
+    return AbortPDU(False, 1, AbortReason.noResponse)
+
+
 class SilentApp(FakeApp):
     """Never answers: models a device that drops SubscribeCOVProperty."""
 
     async def request(self, apdu: Any) -> Any:
         self.requests.append(apdu)
-        await asyncio.Event().wait()
+        raise _no_response()
 
 
-async def test_object_subscribe_times_out_on_silent_device(monkeypatch) -> None:
-    import custom_components.bacnet_hub.client_runtime as runtime
-
-    monkeypatch.setattr(runtime, "CLIENT_COV_REQUEST_TIMEOUT_SECONDS", 0.05)
+@pytest.mark.parametrize("missing_answer", [_no_response(), TimeoutError()])
+async def test_object_subscribe_fails_on_silent_device(missing_answer: BaseException) -> None:
     app = SilentApp()
 
+    async def _unanswered(apdu: Any) -> Any:
+        app.requests.append(apdu)
+        raise missing_answer
+
+    app.request = _unanswered
     context, err = await _open_cov_subscription_context(
         app, address=ADDRESS, object_identifier=OID, process_id=8123, lifetime=600
     )
 
     assert context is None
-    assert isinstance(err, TimeoutError)
+    assert err is missing_answer
     assert app._hub_cov_contexts == {}
-    # confirmed attempt only: a timeout is not a rejection, so no unconfirmed retry
+    # confirmed attempt only: no answer is not a rejection, so no unconfirmed retry
     assert len(app.requests) == 1
 
 
-async def test_property_subscribe_times_out_and_is_not_kept(monkeypatch) -> None:
-    import custom_components.bacnet_hub.client_runtime as runtime
-
+async def test_property_subscribe_fails_and_is_not_kept(monkeypatch) -> None:
     app = FakeApp()
     context, _ = await _open_cov_subscription_context(
         app, address=ADDRESS, object_identifier=OID, process_id=8123, lifetime=600
@@ -630,14 +636,13 @@ async def test_property_subscribe_times_out_and_is_not_kept(monkeypatch) -> None
 
     async def _silent(apdu: Any) -> Any:
         app.requests.append(apdu)
-        await asyncio.Event().wait()
+        raise _no_response()
 
-    monkeypatch.setattr(runtime, "CLIENT_COV_REQUEST_TIMEOUT_SECONDS", 0.05)
     monkeypatch.setattr(app, "request", _silent)
 
     err = await _open_cov_property_subscription(context, "priorityArray")
 
-    assert isinstance(err, TimeoutError)
+    assert classify(err) is FailureKind.NO_ANSWER
     assert context.property_subscriptions == []
 
 

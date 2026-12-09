@@ -31,7 +31,6 @@ from .const import (
     CONF_PUBLISH_MODE,
     DEFAULT_PUBLISH_MODE,
     DOMAIN,
-    KEY_CLIENT_COV_SUBSCRIBE_SEM,
     KEY_CLIENT_COV_UNSUPPORTED,
     KEY_CLIENT_POINT_ENTITIES,
     POINT_MISSING_KEY,
@@ -1442,7 +1441,6 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     data.setdefault("client_diag_cache", {}).pop(entry.entry_id, None)
     data.setdefault("client_point_cache", {}).pop(entry.entry_id, None)
     data[KEY_CLIENT_IAM_CACHE].pop(entry.entry_id, None)
-    data.setdefault(KEY_CLIENT_COV_SUBSCRIBE_SEM, {}).pop(entry.entry_id, None)
     data.setdefault(KEY_CLIENT_COV_UNSUPPORTED, {}).pop(entry.entry_id, None)
     pending = event_sync_tasks.pop(entry.entry_id, None)
     if pending and not pending.done():

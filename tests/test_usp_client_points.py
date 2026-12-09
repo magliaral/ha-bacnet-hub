@@ -21,6 +21,7 @@ from custom_components.bacnet_hub.client_runtime import (
     _cov_unsupported_key,
 )
 from custom_components.bacnet_hub.const import DOMAIN
+from custom_components.bacnet_hub.protocol.throttle import PeerSilentError
 
 ADDRESS = "192.168.1.10"
 BO_POINT = {
@@ -179,3 +180,61 @@ async def test_number_writes_at_the_configured_priority(runtime) -> None:
     assert args[:4] == (ADDRESS, "analog-output,3", "presentValue", 22.5)
     assert kwargs.get("priority") == 10
     assert kwargs.get("array_index") is None
+
+
+@pytest.mark.parametrize(
+    ("error", "retry_in", "next_delay", "rescan"),
+    [
+        (AbortPDU(False, 1, AbortReason.noResponse), 10.0, 20.0, True),
+        (PeerSilentError(25.0), 25.0, 10.0, False),
+        (PeerSilentError(3.0), 10.0, 10.0, False),
+    ],
+)
+async def test_refusal_because_the_device_is_silent_keeps_the_backoff(
+    runtime, monkeypatch, error: BaseException, retry_in: float, next_delay: float, rescan: bool
+) -> None:
+    """A request the throttle did not send says nothing new about the
+    device: no longer backoff, no rescan, retry once it may be asked."""
+    sent: list[str] = []
+    delays: list[float] = []
+
+    async def _open_context(app: Any, **kwargs: Any) -> tuple[None, BaseException]:
+        return None, error
+
+    monkeypatch.setattr(entities_module, "_open_cov_subscription_context", _open_context)
+    monkeypatch.setattr(entities_module, "async_dispatcher_send", lambda hass, signal, *a: sent.append(signal))
+    monkeypatch.setattr(
+        entities_module, "async_call_later", lambda hass, delay, action: delays.append(delay) or (lambda: None)
+    )
+    entity = BacnetClientPointSensor(_hass(FakeApp(), AI_POINT), "entry1", "client_5", 5, "ai_1")
+
+    await entity._async_register_cov()
+
+    assert not entity._cov_registered
+    assert delays == [retry_in + 0.5]
+    assert entity._cov_retry_delay_seconds == next_delay
+    assert any("rescan" in signal for signal in sent) is rescan
+
+
+@pytest.mark.parametrize(
+    ("outcome", "level"),
+    [
+        (AbortPDU(False, 1, AbortReason.noResponse), "DEBUG"),
+        (PeerSilentError(30.0), "DEBUG"),
+        (Error(service_choice=5, errorClass="object", errorCode="unknownObject"), "DEBUG"),
+        (Error(service_choice=5, errorClass="services", errorCode="serviceRequestDenied"), "WARNING"),
+    ],
+)
+async def test_only_a_refused_cancel_is_a_warning_at_removal(
+    runtime, caplog, outcome: BaseException, level: str
+) -> None:
+    entity = BacnetClientPointSensor(_hass(FakeApp(), AI_POINT), "entry1", "client_5", 5, "ai_1")
+
+    async def _aexit(*args: Any) -> BaseException:
+        return outcome
+
+    with caplog.at_level("DEBUG", logger=entities_module.__name__):
+        await entity._async_cleanup_cov_context(SimpleNamespace(__aexit__=_aexit), final=True)
+
+    [record] = [r for r in caplog.records if "COV cancel" in r.getMessage()]
+    assert record.levelname == level

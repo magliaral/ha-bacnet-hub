@@ -22,6 +22,7 @@ from homeassistant.helpers.typing import StateType
 from .const import DOMAIN, KEY_CLIENT_POINT_ENTITIES, POINT_MISSING_KEY
 from .helpers.tasks import create_logged_task
 from .protocol.errors import FailureKind, classify
+from .protocol.throttle import PeerSilentError, RequestClass, request_class
 from .client_runtime import (
     CLIENT_COV_IAM_REFRESH_MIN_SECONDS,
     CLIENT_COV_LEASE_SECONDS,
@@ -29,7 +30,6 @@ from .client_runtime import (
     CLIENT_PRIORITY_POLL_INTERVAL,
     CLIENT_WRITE_READBACK_DELAY_SECONDS,
     _client_cov_signal,
-    _client_cov_subscribe_semaphore,
     _client_cov_unsupported,
     _client_device_info,
     _client_points_get,
@@ -229,7 +229,7 @@ class BacnetClientPointBase:
         self._readback_task = create_logged_task(
             self.hass,
             self._async_readback_present_value(
-                app, address, object_type, int(object_instance)
+                app, address, object_type, int(object_instance), RequestClass.INTERACTIVE
             ),
             logger=_LOGGER,
             message=f"presentValue read-back for {self._point_key}",
@@ -250,43 +250,48 @@ class BacnetClientPointBase:
         return app, address, object_type, int(object_instance)
 
     async def _async_readback_present_value(
-        self, app: Any, address: str, object_type: str, object_instance: int
+        self,
+        app: Any,
+        address: str,
+        object_type: str,
+        object_instance: int,
+        cls: RequestClass,
     ) -> None:
         await asyncio.sleep(CLIENT_WRITE_READBACK_DELAY_SECONDS)
         objid = f"{object_type},{int(object_instance)}"
         try:
-            if _point_has_priority_array(self._get_point()):
-                # Commandable points: also refresh priorityArray and
-                # relinquishDefault so the attributes stay in sync.
-                values = await _read_remote_properties(
-                    app,
-                    address,
-                    objid,
-                    ["presentValue", "priorityArray", "relinquishDefault"],
-                )
-                # Failed reads come back as None; never clobber the cache with them.
-                updates: dict[str, Any] = {}
-                if values.get("presentValue") is not None:
-                    updates["present_value"] = values["presentValue"]
-                priority_array = _normalize_priority_array(values.get("priorityArray"))
-                if priority_array is not None:
-                    updates["priority_array"] = priority_array
-                relinquish_default = _normalize_priority_slot(
-                    values.get("relinquishDefault")
-                )
-                if relinquish_default is not None:
-                    updates["relinquish_default"] = relinquish_default
-                if not updates:
-                    return
-            else:
-                value = await _read_remote_property(app, address, objid, "presentValue")
-                updates = {"present_value": value}
+            with request_class(cls):
+                updates = await self._async_read_back(app, address, objid)
         except (ErrorRejectAbortNack, Exception):
             _LOGGER.debug(
                 "presentValue read-back failed for %s", self._point_key, exc_info=True
             )
             return
-        self._update_point_cache(updates)
+        if updates:
+            self._update_point_cache(updates)
+
+    async def _async_read_back(self, app: Any, address: str, objid: str) -> dict[str, Any]:
+        if not _point_has_priority_array(self._get_point()):
+            return {"present_value": await _read_remote_property(app, address, objid, "presentValue")}
+        # Commandable points: also refresh priorityArray and relinquishDefault
+        # so the attributes stay in sync.
+        values = await _read_remote_properties(
+            app,
+            address,
+            objid,
+            ["presentValue", "priorityArray", "relinquishDefault"],
+        )
+        # Failed reads come back as None; never clobber the cache with them.
+        updates: dict[str, Any] = {}
+        if values.get("presentValue") is not None:
+            updates["present_value"] = values["presentValue"]
+        priority_array = _normalize_priority_array(values.get("priorityArray"))
+        if priority_array is not None:
+            updates["priority_array"] = priority_array
+        relinquish_default = _normalize_priority_slot(values.get("relinquishDefault"))
+        if relinquish_default is not None:
+            updates["relinquish_default"] = relinquish_default
+        return updates
 
     def _update_present_value_cache(self, value: Any) -> None:
         self._update_point_cache({"present_value": value})
@@ -447,6 +452,10 @@ class BacnetClientPointEntityBase(BacnetClientPointBase):
         if self._cov_reregister_task is not None and not self._cov_reregister_task.done():
             self._cov_reregister_task.cancel()
         self._cov_reregister_task = None
+        # A renewal in flight holds the lock; the device-side cancel below
+        # waits for its transaction anyway (see protocol.throttle).
+        if self._cov_refresh_task is not None and not self._cov_refresh_task.done():
+            self._cov_refresh_task.cancel()
         async with self._cov_lock:
             await self._async_stop_cov_runtime(final=True)
 
@@ -473,7 +482,7 @@ class BacnetClientPointEntityBase(BacnetClientPointBase):
         # immediate re-read may still return the old slot value; verify with
         # the standard delayed read-back as well. A release that does not
         # change presentValue triggers no COV, so this is the only correction.
-        self._schedule_priority_array_refresh()
+        self._schedule_priority_array_refresh(RequestClass.INTERACTIVE)
         _LOGGER.debug(
             "Released %s at priority %s", self._point_key, int(priority)
         )
@@ -485,9 +494,9 @@ class BacnetClientPointEntityBase(BacnetClientPointBase):
     def _handle_priority_poll(self, _now: Any) -> None:
         if self._cov_covers_priority_properties():
             return
-        self._schedule_priority_array_refresh()
+        self._schedule_priority_array_refresh(RequestClass.POLL)
 
-    def _schedule_priority_array_refresh(self) -> None:
+    def _schedule_priority_array_refresh(self, cls: RequestClass) -> None:
         """Schedule a delayed re-read of presentValue/priorityArray/relinquishDefault.
 
         Triggered by the periodic poll, by COV presentValue changes and after
@@ -506,7 +515,7 @@ class BacnetClientPointEntityBase(BacnetClientPointBase):
         self._readback_task = create_logged_task(
             self.hass,
             self._async_readback_present_value(
-                app, address, object_type, object_instance
+                app, address, object_type, object_instance, cls
             ),
             logger=_LOGGER,
             message=f"priorityArray refresh for {self._point_key}",
@@ -664,14 +673,17 @@ class BacnetClientPointEntityBase(BacnetClientPointBase):
         if outcome is None:
             return
         # unknown-object: the device dropped the object and with it the
-        # subscription, so there is nothing left to warn about.
-        gone = classify(outcome) is FailureKind.MISSING
-        log = _LOGGER.warning if final and not gone else _LOGGER.debug
+        # subscription, so there is nothing left to warn about. No answer:
+        # a device that went offline would log once per point.
+        kind = classify(outcome)
+        quiet = kind in (FailureKind.MISSING, FailureKind.NO_ANSWER)
+        log = _LOGGER.warning if final and not quiet else _LOGGER.debug
         log(
-            "COV cancel for %s not accepted (%s); the device keeps the "
-            "subscription until its lease expires",
+            "COV cancel for %s %s (%s); the device keeps the subscription "
+            "until its lease expires",
             self._point_key,
-            outcome,
+            "not answered" if kind is FailureKind.NO_ANSWER else "not accepted",
+            "no response" if isinstance(outcome, TimeoutError) else outcome,
         )
 
     async def _async_register_cov(self) -> None:
@@ -719,17 +731,13 @@ class BacnetClientPointEntityBase(BacnetClientPointBase):
         async with self._cov_lock:
             await self._async_stop_cov_runtime()
 
-            subscribe_sem = _client_cov_subscribe_semaphore(
-                self.hass, self._entry_id, self._client_id
+            opened_context, last_err = await _open_cov_subscription_context(
+                app,
+                address=address,
+                object_identifier=object_identifier,
+                process_id=process_id,
+                lifetime=CLIENT_COV_LEASE_SECONDS,
             )
-            async with subscribe_sem:
-                opened_context, last_err = await _open_cov_subscription_context(
-                    app,
-                    address=address,
-                    object_identifier=object_identifier,
-                    process_id=process_id,
-                    lifetime=CLIENT_COV_LEASE_SECONDS,
-                )
             self._cov_context = opened_context
             self._cov_registered = False
             if last_err is not None and classify(last_err) is FailureKind.MISSING:
@@ -755,16 +763,23 @@ class BacnetClientPointEntityBase(BacnetClientPointBase):
                     exc_info=exc_info,
                 )
                 now_fail = time.monotonic()
-                if now_fail >= self._cov_rescan_not_before_ts:
-                    self._cov_rescan_not_before_ts = now_fail + 10.0
-                    async_dispatcher_send(
-                        self.hass,
-                        _client_rescan_signal(self._entry_id),
-                        {"instance": self._client_instance},
-                    )
                 retry_delay = self._cov_retry_delay_seconds
-                self._cov_retry_not_before_ts = time.monotonic() + retry_delay
-                self._cov_retry_delay_seconds = min(self._cov_retry_delay_seconds * 2.0, 300.0)
+                if isinstance(last_err, PeerSilentError):
+                    # Not sent: the device stayed silent on an earlier
+                    # request. That says nothing new about it, so the backoff
+                    # stays and no rescan is asked for; try again once the
+                    # device may be asked again.
+                    retry_delay = max(retry_delay, last_err.retry_after)
+                else:
+                    self._cov_retry_delay_seconds = min(retry_delay * 2.0, 300.0)
+                    if now_fail >= self._cov_rescan_not_before_ts:
+                        self._cov_rescan_not_before_ts = now_fail + 10.0
+                        async_dispatcher_send(
+                            self.hass,
+                            _client_rescan_signal(self._entry_id),
+                            {"instance": self._client_instance},
+                        )
+                self._cov_retry_not_before_ts = now_fail + retry_delay
                 self._set_client_points_unavailable(True, reason="cov_register_failed")
                 # Retry on our own instead of waiting for the next I-Am or
                 # the 15-minute rescan.
@@ -797,33 +812,32 @@ class BacnetClientPointEntityBase(BacnetClientPointBase):
             )
             unsupported = _client_cov_unsupported(self.hass, self._entry_id, self._client_id)
             active: set[str] = set()
-            async with subscribe_sem:
-                for property_name in wanted:
-                    key = _cov_unsupported_key(object_identifier, property_name)
-                    if key in unsupported:
-                        continue
-                    err = await _open_cov_property_subscription(
-                        self._cov_context, property_name
-                    )
-                    if err is None:
-                        active.add(property_name)
-                        continue
-                    kind = classify(err)
-                    no_answer = kind is FailureKind.NO_ANSWER
-                    if kind in (FailureKind.UNSUPPORTED, FailureKind.REJECTED):
-                        # Only a refusal proves the device cannot do it; a
-                        # timeout, a full COV table or a missing object is
-                        # retried on the next registration.
-                        unsupported.add(key)
-                    _LOGGER.info(
-                        "Device %s %s SubscribeCOVProperty %s for %s objects (%s); "
-                        "falling back to polling for it",
-                        self._client_instance,
-                        "did not answer" if no_answer else "declined",
-                        property_name,
-                        key.split(":", 1)[0],
-                        "no response" if isinstance(err, TimeoutError) else err,
-                    )
+            for property_name in wanted:
+                key = _cov_unsupported_key(object_identifier, property_name)
+                if key in unsupported:
+                    continue
+                err = await _open_cov_property_subscription(
+                    self._cov_context, property_name
+                )
+                if err is None:
+                    active.add(property_name)
+                    continue
+                kind = classify(err)
+                no_answer = kind is FailureKind.NO_ANSWER
+                if kind in (FailureKind.UNSUPPORTED, FailureKind.REJECTED):
+                    # Only a refusal proves the device cannot do it; a
+                    # timeout, a full COV table or a missing object is
+                    # retried on the next registration.
+                    unsupported.add(key)
+                _LOGGER.info(
+                    "Device %s %s SubscribeCOVProperty %s for %s objects (%s); "
+                    "falling back to polling for it",
+                    self._client_instance,
+                    "did not answer" if no_answer else "declined",
+                    property_name,
+                    key.split(":", 1)[0],
+                    "no response" if isinstance(err, TimeoutError) else err,
+                )
             self._cov_property_active = active
             _LOGGER.debug(
                 "COV subscribed for %s (%s): %s, properties %s",
@@ -964,7 +978,7 @@ class BacnetClientPointEntityBase(BacnetClientPointBase):
             )
 
             if key == "presentvalue" and not self._cov_covers_priority_properties():
-                self._schedule_priority_array_refresh()
+                self._schedule_priority_array_refresh(RequestClass.INTERACTIVE)
 
 
 class BacnetClientPointSensor(BacnetClientPointEntityBase, SensorEntity):

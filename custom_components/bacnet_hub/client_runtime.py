@@ -30,13 +30,13 @@ from .const import (
     CONF_WRITE_PRIORITY,
     DEFAULT_WRITE_PRIORITY,
     DOMAIN,
-    KEY_CLIENT_COV_SUBSCRIBE_SEM,
     KEY_CLIENT_COV_UNSUPPORTED,
     WRITE_PRIORITY_OPTIONS,
     client_display_name,
 )
 from .helpers.bacnet import device_instance_from_identifier as _device_instance_from_identifier
 from .protocol.errors import FailureKind, classify
+from .protocol.throttle import RequestClass, answer_timeout, request_class
 
 HUB_DIAGNOSTIC_FIELDS: list[tuple[str, str]] = [
     ("description", "Description"),
@@ -53,14 +53,12 @@ HUB_DIAGNOSTIC_FIELDS: list[tuple[str, str]] = [
 ]
 HUB_DIAGNOSTIC_SCAN_INTERVAL = timedelta(seconds=60)
 CLIENT_DISCOVERY_TIMEOUT_SECONDS = 3.0
-CLIENT_READ_TIMEOUT_SECONDS = 2.5
 CLIENT_OBJECTLIST_SCAN_LIMIT = 16
-CLIENT_OBJECTLIST_READ_TIMEOUT_SECONDS = 0.6
-# Upper bound for reading a device's whole object list for the point import.
-# bacpypes3 reads the array in one request and falls back to reading the
-# elements (four at a time) when the device cannot segment the answer.
-CLIENT_OBJECTLIST_TIMEOUT_SECONDS = 30.0
-CLIENT_POINT_REFRESH_TIMEOUT_SECONDS = 6.0
+# Wait for a ReadPropertyMultiple answer this long after the request went
+# out, then fall back to single reads: some devices drop the service
+# silently while they answer ReadProperty. Every other request ends when
+# bacpypes3 ends its transaction (apduTimeout x (retries + 1)).
+CLIENT_RPM_ANSWER_SECONDS = 6.0
 # Only the first entries of a device's object list are imported as points.
 CLIENT_POINT_SCAN_LIMIT = 128
 CLIENT_REDISCOVERY_INTERVAL = timedelta(minutes=15)
@@ -87,25 +85,9 @@ COV_PROCESS_IDENTIFIER_MAX = 4194303
 # presentValue; it is read at import and after own writes. Devices that
 # decline priorityArray fall back to polling for it.
 CLIENT_COV_PROPERTY_SUBSCRIPTIONS_COMMANDABLE: tuple[str, ...] = ("priorityArray",)
-# Cap concurrent SubscribeCOV requests per client device. Registration runs
-# in background tasks (and lease renewals fire almost simultaneously), so
-# without a cap a device with many points would see a burst of requests.
-CLIENT_COV_SUBSCRIBE_MAX_PARALLEL = 4
 # A device that announces itself with I-Am may have rebooted and lost its
 # subscriptions; the hub then renews in place, at most this often per point.
 CLIENT_COV_IAM_REFRESH_MIN_SECONDS = 30.0
-# Upper bound for one SubscribeCOV / SubscribeCOVProperty / cancel request.
-# bacpypes3 only gives up on a silent device after apduTimeout times
-# (retries + 1), 12 s with its defaults, and resends the request meanwhile;
-# the cap keeps a registration below that and also ends the wait for an
-# answer that never reaches the request.
-CLIENT_COV_REQUEST_TIMEOUT_SECONDS = 10.0
-# A write waits until bacpypes3 ends its transaction. bacpypes3 resends an
-# unanswered request every apduTimeout until numberOfApduRetries are used up;
-# a hub that reported the failure earlier could see that write reach the
-# device after a newer one. The margin only ends a wait that bacpypes3 never
-# resolves.
-CLIENT_WRITE_WATCHDOG_MARGIN_SECONDS = 5.0
 
 # Delay before reading back presentValue after a write/relinquish. A write
 # below the highest active priority slot does not change presentValue and
@@ -361,19 +343,6 @@ def _client_rescan_signal(entry_id: str) -> str:
     return f"{DOMAIN}_client_rescan_{entry_id}"
 
 
-def _client_cov_subscribe_semaphore(
-    hass: HomeAssistant, entry_id: str, client_id: str
-) -> asyncio.Semaphore:
-    """Return the per-client semaphore limiting concurrent SubscribeCOV calls."""
-    store = hass.data.setdefault(DOMAIN, {}).setdefault(KEY_CLIENT_COV_SUBSCRIBE_SEM, {})
-    per_entry = store.setdefault(entry_id, {})
-    sem = per_entry.get(client_id)
-    if sem is None:
-        sem = asyncio.Semaphore(CLIENT_COV_SUBSCRIBE_MAX_PARALLEL)
-        per_entry[client_id] = sem
-    return sem
-
-
 def _diag_field_slug(key: str) -> str:
     text = str(key or "").strip().lower()
     if text == "mac_address_raw":
@@ -418,20 +387,9 @@ def _cov_unsupported_key(object_identifier: Any, property_identifier: str) -> st
     return f"{object_type}:{property_identifier}"
 
 
-async def _cov_request(app: Any, request: Any, timeout: float | None = None) -> Any:
-    """Send a confirmed COV request with an upper bound on the wait.
-
-    Raises ``TimeoutError`` when the device does not answer in time; the
-    pending bacpypes3 request is cancelled and dropped from its queue.
-    """
-    if timeout is None:
-        timeout = CLIENT_COV_REQUEST_TIMEOUT_SECONDS
-    return await asyncio.wait_for(app.request(request), timeout=timeout)
-
-
 async def _cov_cancel_request(app: Any, request: Any) -> BaseException | None:
-    """Send a COV cancellation; returns the device's error or the timeout
-    instead of raising.
+    """Send a COV cancellation; returns the device's error or the missing
+    answer instead of raising.
 
     bacpypes3 raises an Error/Reject/Abort answer (a BaseException), which
     would escape the entity's teardown; a device that no longer knows the
@@ -439,7 +397,7 @@ async def _cov_cancel_request(app: Any, request: Any) -> BaseException | None:
     not keep the object subscription from being cancelled as well.
     """
     try:
-        await _cov_request(app, request)
+        await app.request(request)
     except (ErrorRejectAbortNack, TimeoutError) as err:
         return err
     return None
@@ -1032,12 +990,8 @@ async def _read_remote_property(
     objid: str,
     prop: str,
     array_index: int | None = None,
-    timeout: float = CLIENT_READ_TIMEOUT_SECONDS,
 ) -> Any:
-    return await asyncio.wait_for(
-        app.read_property(address, objid, prop, array_index=array_index),
-        timeout=timeout,
-    )
+    return await app.read_property(address, objid, prop, array_index=array_index)
 
 
 def _property_identifier_name(value: Any) -> str:
@@ -1082,7 +1036,6 @@ async def _read_remote_properties(
     address: str,
     objid: str,
     properties: list[str],
-    timeout: float = CLIENT_POINT_REFRESH_TIMEOUT_SECONDS,
 ) -> dict[str, Any]:
     result: dict[str, Any] = {}
     unique_props: list[str] = []
@@ -1099,7 +1052,8 @@ async def _read_remote_properties(
         # bacpypes3 takes a flat list: object identifier, its property list,
         # next object identifier, ...
         try:
-            raw = await asyncio.wait_for(rpm(address, [objid, unique_props]), timeout=timeout)
+            with answer_timeout(CLIENT_RPM_ANSWER_SECONDS):
+                raw = await rpm(address, [objid, unique_props])
         except (ErrorRejectAbortNack, Exception):
             raw = None
         mapped = _map_rpm_result(raw, unique_props)
@@ -1112,13 +1066,7 @@ async def _read_remote_properties(
         if prop in result:
             continue
         try:
-            result[prop] = await _read_remote_property(
-                app,
-                address,
-                objid,
-                prop,
-                timeout=CLIENT_READ_TIMEOUT_SECONDS,
-            )
+            result[prop] = await _read_remote_property(app, address, objid, prop)
         except (ErrorRejectAbortNack, Exception):
             result[prop] = None
     return result
@@ -1166,20 +1114,6 @@ def _write_failure(key: str, **placeholders: str) -> HomeAssistantError:
     )
 
 
-def _transaction_seconds(app: Any) -> float:
-    """How long bacpypes3 keeps sending one confirmed request: apduTimeout
-    times (numberOfApduRetries + 1), read from the hub's device object as
-    bacpypes3's client state machine does."""
-    device = getattr(app, "device_object", None)
-    apdu_timeout_ms = getattr(device, "apduTimeout", None)
-    retries = getattr(device, "numberOfApduRetries", None)
-    if apdu_timeout_ms is None:
-        apdu_timeout_ms = 3000  # bacpypes3's default
-    if retries is None:
-        retries = 3  # bacpypes3's default
-    return int(apdu_timeout_ms) / 1000 * (int(retries) + 1)
-
-
 async def _write_client_point_property(
     app: Any,
     address: str,
@@ -1189,25 +1123,20 @@ async def _write_client_point_property(
     value: Any,
     *,
     priority: int | None = None,
-    timeout: float | None = None,
 ) -> None:
     """Write one property of a client point with exactly one WriteProperty.
 
     The hub never repeats a write, not even after a timeout: the device may
     have executed it. Retransmissions of the same request within one
     transaction are bacpypes3's own (APDU retries), and the hub waits for
-    the transaction to end before it reports a missing answer. Failures are
-    raised as HomeAssistantError.
+    the transaction to end before it reports a missing answer; a write is
+    sent even while the device counts as silent. Failures are raised as
+    HomeAssistantError.
     """
     objid = f"{object_type},{int(object_instance)}"
     target = f"{objid} {prop}"
-    if timeout is None:
-        timeout = _transaction_seconds(app) + CLIENT_WRITE_WATCHDOG_MARGIN_SECONDS
     try:
-        result = await asyncio.wait_for(
-            app.write_property(address, objid, prop, value, priority=priority),
-            timeout=timeout,
-        )
+        result = await app.write_property(address, objid, prop, value, priority=priority)
     except (ErrorRejectAbortNack, TimeoutError) as err:
         if classify(err) is FailureKind.NO_ANSWER:
             failure = _write_failure("write_no_answer", target=target)
@@ -1240,7 +1169,6 @@ async def _write_client_point_present_value(
     value: Any,
     *,
     priority: int | None = None,
-    timeout: float | None = None,
 ) -> None:
     await _write_client_point_property(
         app,
@@ -1250,7 +1178,6 @@ async def _write_client_point_present_value(
         "presentValue",
         value,
         priority=priority,
-        timeout=timeout,
     )
 
 
@@ -1275,9 +1202,10 @@ async def _async_release_point(
         priority=int(priority),
     )
     objid = f"{str(object_type)},{int(object_instance)}"
-    values = await _read_remote_properties(
-        app, address, objid, ["presentValue", "priorityArray", "relinquishDefault"]
-    )
+    with request_class(RequestClass.INTERACTIVE):
+        values = await _read_remote_properties(
+            app, address, objid, ["presentValue", "priorityArray", "relinquishDefault"]
+        )
     # Failed reads come back as None; never clobber the cache with them.
     updates: dict[str, Any] = {}
     if values.get("presentValue") is not None:
@@ -1324,9 +1252,10 @@ async def _async_set_point_out_of_service(
         Boolean(bool(enabled)),
     )
     objid = f"{str(object_type)},{int(object_instance)}"
-    values = await _read_remote_properties(
-        app, address, objid, ["statusFlags", "presentValue"]
-    )
+    with request_class(RequestClass.INTERACTIVE):
+        values = await _read_remote_properties(
+            app, address, objid, ["statusFlags", "presentValue"]
+        )
     return _status_updates_from_values(values)
 
 
@@ -1401,7 +1330,7 @@ class CovObjectSubscription(SubscriptionContextManager):
             lifetime=self.lifetime,
             destination=self.address,
         )
-        await _cov_request(self.app, request)
+        await self.app.request(request)
 
     async def __aexit__(self, *exc_details: Any) -> BaseException | None:
         """Cancel the subscription; returns the device's error response or the
@@ -1476,7 +1405,7 @@ class CovPropertySubscription(SubscriptionContextManager):
             monitoredPropertyIdentifier=self._property_reference(),
             destination=self.address,
         )
-        await _cov_request(self.app, request)
+        await self.app.request(request)
 
     async def __aexit__(self, *exc_details: Any) -> BaseException | None:
         if exc_details and exc_details != (None, None, None):
@@ -1546,7 +1475,8 @@ async def _open_cov_subscription_context(
             return context, None
         except ErrorRejectAbortNack as err:
             last_err = err
-            if confirmed:
+            # Without an answer the device has not declined anything.
+            if confirmed and classify(err) is not FailureKind.NO_ANSWER:
                 _LOGGER.debug(
                     "Device %s rejected confirmed COV for %s (%s); retrying unconfirmed",
                     address,
@@ -1570,9 +1500,10 @@ async def _async_refresh_cov_subscription(context: Any) -> None:
     ``refresh_subscription``, so no bacpypes3 refresh timer exists. Raises
     the device's ErrorRejectAbortNack or TimeoutError when the renewal fails.
     """
-    await context.refresh_subscription()
-    for property_subscription in list(getattr(context, "property_subscriptions", ())):
-        await property_subscription.refresh_subscription()
+    with request_class(RequestClass.RENEW):
+        await context.refresh_subscription()
+        for property_subscription in list(getattr(context, "property_subscriptions", ())):
+            await property_subscription.refresh_subscription()
 
 
 async def _read_object_list_elements(
@@ -1618,12 +1549,7 @@ async def _read_client_object_list(
     """
     device_obj = f"device,{int(client_instance)}"
     try:
-        raw_list = list(
-            await asyncio.wait_for(
-                app.read_object_list(address, device_obj),
-                timeout=CLIENT_OBJECTLIST_TIMEOUT_SECONDS,
-            )
-        )
+        raw_list = list(await app.read_object_list(address, device_obj))
         total = len(raw_list)
     except ErrorRejectAbortNack as err:
         # bacpypes3 falls back to element reads only for the Abort reasons
@@ -1639,10 +1565,7 @@ async def _read_client_object_list(
             address,
             err,
         )
-        raw_list, total = await asyncio.wait_for(
-            _read_object_list_elements(app, address, device_obj),
-            timeout=CLIENT_OBJECTLIST_TIMEOUT_SECONDS,
-        )
+        raw_list, total = await _read_object_list_elements(app, address, device_obj)
     object_list: list[tuple[str, int]] = []
     for item in raw_list[:CLIENT_POINT_SCAN_LIMIT]:
         parsed = _parse_object_list_item(item)
@@ -1809,23 +1732,13 @@ async def _read_client_runtime(
         try:
             list_len = _to_int(
                 await _read_remote_property(
-                    app,
-                    address,
-                    device_obj,
-                    "objectList",
-                    array_index=0,
-                    timeout=CLIENT_OBJECTLIST_READ_TIMEOUT_SECONDS,
+                    app, address, device_obj, "objectList", array_index=0
                 )
             )
             if list_len and list_len > 0:
                 for idx in range(1, min(list_len, CLIENT_OBJECTLIST_SCAN_LIMIT) + 1):
                     oid = await _read_remote_property(
-                        app,
-                        address,
-                        device_obj,
-                        "objectList",
-                        array_index=idx,
-                        timeout=CLIENT_OBJECTLIST_READ_TIMEOUT_SECONDS,
+                        app, address, device_obj, "objectList", array_index=idx
                     )
                     inst = _object_identifier_instance(oid, "network-port")
                     if inst is not None:
