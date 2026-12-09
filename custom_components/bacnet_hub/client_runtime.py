@@ -1540,6 +1540,9 @@ class ClientObjectList(NamedTuple):
     # True when the device's whole object list was within the scan limit:
     # only then does an imported point missing from it prove anything.
     complete: bool
+    # Instance of the first network-port object among the entries read;
+    # spares the device-data refresh its own search.
+    network_port: int | None = None
 
 
 async def _read_client_object_list(
@@ -1571,6 +1574,14 @@ async def _read_client_object_list(
             err,
         )
         raw_list, total = await _read_object_list_elements(app, address, device_obj)
+    network_port = next(
+        (
+            inst
+            for inst in (_object_identifier_instance(item, "network-port") for item in raw_list)
+            if inst is not None
+        ),
+        None,
+    )
     object_list: list[tuple[str, int]] = []
     for item in raw_list[:CLIENT_POINT_SCAN_LIMIT]:
         parsed = _parse_object_list_item(item)
@@ -1582,7 +1593,9 @@ async def _read_client_object_list(
             continue
         canonical_type = type_info[1]
         object_list.append((canonical_type, int(inst)))
-    return ClientObjectList(object_list, complete=total <= CLIENT_POINT_SCAN_LIMIT)
+    return ClientObjectList(
+        object_list, complete=total <= CLIENT_POINT_SCAN_LIMIT, network_port=network_port
+    )
 
 
 async def _discover_remote_clients(server: Any) -> list[tuple[int, str]]:

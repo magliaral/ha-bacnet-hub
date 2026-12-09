@@ -9,7 +9,7 @@ from homeassistant.components.sensor import SensorEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_connect, async_dispatcher_send
-from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.helpers.event import async_call_later, async_track_time_interval
 
 from .const import (
     CONF_ADDRESS,
@@ -23,6 +23,7 @@ from .const import (
 )
 from .client_point_entities import BacnetClientPointSensor
 from .helpers.tasks import create_logged_task
+from .protocol.throttle import PeerSilentError
 from .sensor_entities import (
     BacnetClientDetailSensor,
     BacnetHubDetailSensor,
@@ -59,6 +60,11 @@ _LOGGER = logging.getLogger(__name__)
 CLIENT_IAM_CACHE_KEY = "client_iam_cache"
 CLIENT_POINT_IMPORT_MAX_PARALLEL = 8
 CLIENT_SCAN_MAX_PARALLEL = 4
+# A point import that failed transiently is retried for that device after
+# this delay, doubled per further failure up to the maximum; a successful
+# import resets it.
+CLIENT_IMPORT_RETRY_MIN_SECONDS = 10.0
+CLIENT_IMPORT_RETRY_MAX_SECONDS = 900.0
 
 
 class _ClientPointImportTransientError(RuntimeError):
@@ -96,6 +102,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
     client_added_field_keys: dict[str, set[tuple[str, str]]] = {}
     client_added_point_keys: dict[str, set[str]] = {}
     rescan_not_before_ts: float = 0.0
+    # Devices whose I-Am is being processed (single flight per device), and
+    # the address of an I-Am that arrived meanwhile.
+    client_iam_running: set[int] = set()
+    client_iam_pending: dict[int, str] = {}
+    import_retry_delay: dict[int, float] = {}
+    import_retry_unsubs: dict[int, Any] = {}
 
     def _is_current_server_ref() -> bool:
         current = hass.data.get(DOMAIN, {}).get("servers", {}).get(entry.entry_id)
@@ -119,6 +131,43 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
         bg_tasks.clear()
 
     entry.async_on_unload(_cancel_bg_tasks)
+
+    @callback
+    def _cancel_import_retries() -> None:
+        for unsub in import_retry_unsubs.values():
+            unsub()
+        import_retry_unsubs.clear()
+
+    entry.async_on_unload(_cancel_import_retries)
+
+    def _schedule_import_retry(instance: int, err: BaseException) -> None:
+        """Retry a transiently failed point import with backoff per device."""
+        if instance in import_retry_unsubs:
+            return
+        delay = import_retry_delay.get(instance, CLIENT_IMPORT_RETRY_MIN_SECONDS)
+        cause = err.__cause__
+        if isinstance(cause, PeerSilentError):
+            # Not sent: the backoff stays; retry once the device may be asked.
+            delay = max(delay, cause.retry_after)
+        else:
+            import_retry_delay[instance] = min(delay * 2, CLIENT_IMPORT_RETRY_MAX_SECONDS)
+
+        @callback
+        def _retry_due(_now: Any) -> None:
+            import_retry_unsubs.pop(instance, None)
+            if _is_current_server_ref():
+                _start_bg_task(_scan_and_add_new_clients(instance))
+
+        import_retry_unsubs[instance] = async_call_later(hass, delay, _retry_due)
+        _LOGGER.debug(
+            "Point import of client %s failed transiently; retrying in %.0f s", instance, delay
+        )
+
+    def _import_succeeded(instance: int) -> None:
+        import_retry_delay.pop(instance, None)
+        unsub = import_retry_unsubs.pop(instance, None)
+        if unsub is not None:
+            unsub()
 
     def _client_entities(
         client_instance: int,
@@ -205,21 +254,20 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
         existing_point_keys = set(point_cache.keys()) if only_new else set()
 
         try:
-            object_list, object_list_complete = await _read_client_object_list(
-                app, address, instance
-            )
-        except (ErrorRejectAbortNack, Exception):
+            read_list = await _read_client_object_list(app, address, instance)
+        except (ErrorRejectAbortNack, Exception) as err:
             _LOGGER.debug(
                 "Client object-list read failed for %s (%s)",
                 instance,
                 address,
                 exc_info=True,
             )
-            if point_cache:
-                raise _ClientPointImportTransientError(
-                    f"object-list read failed for {instance} ({address})"
-                )
-            return []
+            raise _ClientPointImportTransientError(
+                f"object-list read failed for {instance} ({address})"
+            ) from err
+        object_list = read_list.points
+        if read_list.network_port is not None:
+            client_network_port_hints[client_id] = read_list.network_port
         if not object_list:
             _LOGGER.debug("No client object-list entries for %s (%s)", instance, address)
             if point_cache:
@@ -249,7 +297,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
         # Objects the device no longer lists: flag them so their entities stop
         # subscribing and bacnet_hub.remove_missing_points can drop them. A
         # list cut at the scan limit proves nothing, so skip then.
-        if object_list_complete:
+        if read_list.complete:
             missing_payload: dict[str, dict[str, Any]] = {}
             for point_key, raw_point in point_cache.items():
                 if point_key in listed_point_keys or (raw_point or {}).get(POINT_MISSING_KEY):
@@ -369,7 +417,26 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
         address = str(client_address or "").strip()
         if not address:
             return
+        # One run per device at a time: a rescan reaches a device both through
+        # its I-Am and through the scan loop. An I-Am from another address
+        # that arrives meanwhile is processed right after the running pass.
+        if instance in client_iam_running:
+            _LOGGER.debug("Client %s is already being processed; skipping", instance)
+            client_iam_pending[instance] = address
+            return
+        client_iam_running.add(instance)
+        try:
+            while True:
+                await _process_client_iam_once(instance, address)
+                pending = client_iam_pending.pop(instance, None)
+                if pending is None or pending == address:
+                    break
+                address = pending
+        finally:
+            client_iam_running.discard(instance)
+            client_iam_pending.pop(instance, None)
 
+    async def _process_client_iam_once(instance: int, address: str) -> None:
         new_entities: list[SensorEntity] = []
         if instance not in known_client_instances:
             known_client_instances.add(instance)
@@ -421,17 +488,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
                 only_new=not should_force_point_refresh,
             )
             new_entities.extend(imported_point_entities)
-        except _ClientPointImportTransientError:
-            async_dispatcher_send(
-                hass,
-                _client_rescan_signal(entry.entry_id),
-                {"instance": instance},
-            )
-            _LOGGER.debug(
-                "Requested targeted client rescan after transient point import failure for %s (%s)",
-                instance,
-                latest_address,
-            )
+            _import_succeeded(instance)
+        except _ClientPointImportTransientError as err:
+            _schedule_import_retry(instance, err)
         except (ErrorRejectAbortNack, Exception):
             _LOGGER.debug(
                 "Client point import failed for %s (%s)",
@@ -467,21 +526,21 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
         or {}
     )
     if cached_iam:
+        # In the background: importing many points must not hold up the
+        # platform setup (and with it Home Assistant's start).
         _LOGGER.debug("Applying %d cached I-Am entries for %s", len(cached_iam), entry.entry_id)
+        replay_slots = asyncio.Semaphore(CLIENT_SCAN_MAX_PARALLEL)
+
+        async def _replay_cached_iam(instance: int, address: str) -> None:
+            async with replay_slots:
+                await _process_client_iam(instance, address)
+
         for instance_key, address_raw in sorted(cached_iam.items(), key=lambda item: str(item[0])):
             instance = _to_int(instance_key)
             address = _safe_text(address_raw)
             if instance is None or not address:
                 continue
-            try:
-                await _process_client_iam(int(instance), str(address))
-            except (ErrorRejectAbortNack, Exception):
-                _LOGGER.debug(
-                    "Applying cached I-Am failed for %s (%s)",
-                    instance,
-                    address,
-                    exc_info=True,
-                )
+            _start_bg_task(_replay_cached_iam(int(instance), str(address)))
 
     @callback
     def _on_client_rescan(payload: dict[str, Any] | None = None) -> None:

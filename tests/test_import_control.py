@@ -1,0 +1,221 @@
+"""Point import control: one run per device, backoff after transient
+failures, cached I-Ams replayed without holding up the platform setup."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncIterator, Callable
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.dispatcher import async_dispatcher_send
+
+import custom_components.bacnet_hub.sensor as sensor_module
+from custom_components.bacnet_hub.client_runtime import ClientObjectList, _client_points_get
+from custom_components.bacnet_hub.const import DOMAIN, client_iam_signal
+from custom_components.bacnet_hub.protocol.throttle import PeerSilentError
+from custom_components.bacnet_hub.server import CLIENT_IAM_CACHE_KEY
+
+ENTRY_ID = "entry1"
+ADDRESS = "192.0.2.10"
+
+
+class FakeEntry:
+    def __init__(self, hass: HomeAssistant) -> None:
+        self.entry_id = ENTRY_ID
+        self.data: dict[str, Any] = {"instance": 8123, "address": "192.0.2.1/24"}
+        self.options: dict[str, Any] = {}
+        self.unloads: list[Callable[[], None]] = []
+
+    def async_on_unload(self, func: Callable[[], None]) -> None:
+        self.unloads.append(func)
+
+    def async_create_background_task(self, hass: HomeAssistant, coro: Any, name: str) -> asyncio.Task:
+        return hass.async_create_background_task(coro, name)
+
+
+@pytest.fixture
+async def setup(tmp_path, monkeypatch) -> AsyncIterator[SimpleNamespace]:
+    hass = HomeAssistant(str(tmp_path))
+    hass.data[DOMAIN] = {
+        "published": {},
+        "servers": {ENTRY_ID: SimpleNamespace(app=SimpleNamespace(), instance=8123)},
+        CLIENT_IAM_CACHE_KEY: {},
+    }
+    state = SimpleNamespace(
+        refreshes=[],
+        addresses=[],
+        release=asyncio.Event(),
+        object_list_error=None,
+        discovered=[],
+        retries=[],
+        entry=FakeEntry(hass),
+    )
+    state.release.set()
+
+    async def _refresh(**kwargs: Any) -> None:
+        state.refreshes.append(kwargs["client_instance"])
+        state.addresses.append(kwargs["client_address"])
+        await state.release.wait()
+
+    async def _object_list(app: Any, address: str, instance: int) -> ClientObjectList:
+        if state.object_list_error is not None:
+            raise state.object_list_error
+        return ClientObjectList([("analog-input", 1)], complete=True)
+
+    async def _discover(server: Any) -> list[tuple[int, str]]:
+        return list(state.discovered)
+
+    def _call_later(hass: Any, delay: float, action: Any) -> Callable[[], None]:
+        state.retries.append((delay, action))
+        return lambda: None
+
+    monkeypatch.setattr(sensor_module, "_refresh_client_cache", _refresh)
+    monkeypatch.setattr(sensor_module, "_read_client_object_list", _object_list)
+    monkeypatch.setattr(sensor_module, "_discover_remote_clients", _discover)
+    monkeypatch.setattr(sensor_module, "async_call_later", _call_later)
+
+    async def _start() -> None:
+        await sensor_module.async_setup_entry(hass, state.entry, lambda entities: None)
+
+    state.hass = hass
+    state.start = _start
+    try:
+        yield state
+    finally:
+        for unload in state.entry.unloads:
+            unload()
+        await hass.async_stop(force=True)
+
+
+async def _settle() -> None:
+    for _ in range(5):
+        await asyncio.sleep(0)
+
+
+async def test_cached_i_am_is_replayed_without_holding_up_the_setup(setup) -> None:
+    setup.hass.data[DOMAIN][CLIENT_IAM_CACHE_KEY][ENTRY_ID] = {"5": ADDRESS}
+    setup.release.clear()  # the device read hangs
+
+    async with asyncio.timeout(2):
+        await setup.start()
+    await _settle()
+
+    assert setup.refreshes == [5]
+    setup.release.set()
+
+
+async def test_device_is_processed_once_at_a_time(setup) -> None:
+    await setup.start()
+    setup.release.clear()
+
+    for _ in range(3):
+        async_dispatcher_send(
+            setup.hass, client_iam_signal(ENTRY_ID), {"instance": 5, "address": ADDRESS}
+        )
+    await _settle()
+    assert setup.refreshes == [5]
+
+    setup.release.set()
+    await _settle()
+    async_dispatcher_send(
+        setup.hass, client_iam_signal(ENTRY_ID), {"instance": 5, "address": ADDRESS}
+    )
+    await _settle()
+    assert setup.refreshes == [5, 5]
+
+
+async def test_transient_import_failure_is_retried_with_backoff(setup) -> None:
+    await setup.start()
+    # a device with imported points whose object list cannot be read
+    _client_points_get(setup.hass, ENTRY_ID, "client_5")["ai_1"] = {"point_key": "ai_1"}
+    setup.object_list_error = TimeoutError()
+    setup.discovered = [(5, ADDRESS)]
+
+    async_dispatcher_send(
+        setup.hass, client_iam_signal(ENTRY_ID), {"instance": 5, "address": ADDRESS}
+    )
+    await _settle()
+    delays = []
+    for _ in range(8):
+        assert len(setup.retries) == len(delays) + 1
+        delay, retry = setup.retries[-1]
+        delays.append(delay)
+        retry(None)  # the retry rescans the device
+        await _settle()
+
+    assert delays == [10.0, 20.0, 40.0, 80.0, 160.0, 320.0, 640.0, 900.0]
+
+    setup.object_list_error = None
+    _, retry = setup.retries[-1]
+    retry(None)
+    await _settle()
+    setup.object_list_error = TimeoutError()
+    async_dispatcher_send(
+        setup.hass, client_iam_signal(ENTRY_ID), {"instance": 5, "address": ADDRESS}
+    )
+    await _settle()
+    assert setup.retries[-1][0] == 10.0  # reset by the successful import
+
+
+async def test_silent_device_does_not_raise_the_import_backoff(setup) -> None:
+    await setup.start()
+    _client_points_get(setup.hass, ENTRY_ID, "client_5")["ai_1"] = {"point_key": "ai_1"}
+    setup.object_list_error = PeerSilentError(30.0)
+    setup.discovered = [(5, ADDRESS)]
+
+    async_dispatcher_send(
+        setup.hass, client_iam_signal(ENTRY_ID), {"instance": 5, "address": ADDRESS}
+    )
+    await _settle()
+    for _ in range(3):
+        _, retry = setup.retries[-1]
+        retry(None)
+        await _settle()
+
+    # retried once the device may be asked again, without growing backoff
+    assert [delay for delay, _ in setup.retries] == [30.0] * 4
+
+
+async def test_i_am_from_a_new_address_during_a_run_is_processed_after_it(setup) -> None:
+    await setup.start()
+    setup.release.clear()
+    for address in (ADDRESS, "192.0.2.20", "192.0.2.21"):
+        async_dispatcher_send(
+            setup.hass, client_iam_signal(ENTRY_ID), {"instance": 5, "address": address}
+        )
+    await _settle()
+    assert setup.addresses == [ADDRESS]
+
+    setup.release.set()
+    await _settle()
+    assert setup.addresses == [ADDRESS, "192.0.2.21"]  # the latest one
+
+
+async def test_cached_i_ams_are_replayed_a_few_devices_at_a_time(setup) -> None:
+    setup.hass.data[DOMAIN][CLIENT_IAM_CACHE_KEY][ENTRY_ID] = {
+        str(instance): f"192.0.2.{instance}" for instance in range(1, 9)
+    }
+    setup.release.clear()
+
+    await setup.start()
+    await _settle()
+    assert len(setup.refreshes) == sensor_module.CLIENT_SCAN_MAX_PARALLEL
+
+    setup.release.set()
+    await _settle()
+    assert sorted(setup.refreshes) == list(range(1, 9))
+
+
+async def test_first_import_of_a_device_is_retried_after_a_failure(setup) -> None:
+    await setup.start()
+    setup.object_list_error = TimeoutError()
+
+    async_dispatcher_send(
+        setup.hass, client_iam_signal(ENTRY_ID), {"instance": 5, "address": ADDRESS}
+    )
+    await _settle()
+
+    assert [delay for delay, _ in setup.retries] == [10.0]
