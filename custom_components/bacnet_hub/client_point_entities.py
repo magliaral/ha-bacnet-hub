@@ -735,7 +735,7 @@ class BacnetClientPointEntityBase(BacnetClientPointBase):
             if last_err is not None and classify(last_err) is FailureKind.MISSING:
                 _LOGGER.info(
                     "Device %s no longer has %s; marking the point as missing",
-                    address,
+                    self._client_instance,
                     object_identifier,
                 )
                 self._update_point_cache(
@@ -818,7 +818,7 @@ class BacnetClientPointEntityBase(BacnetClientPointBase):
                     _LOGGER.info(
                         "Device %s %s SubscribeCOVProperty %s for %s objects (%s); "
                         "falling back to polling for it",
-                        address,
+                        self._client_instance,
                         "did not answer" if no_answer else "declined",
                         property_name,
                         key.split(":", 1)[0],

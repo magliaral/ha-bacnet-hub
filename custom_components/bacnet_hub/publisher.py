@@ -209,7 +209,8 @@ async def forward_to_ha_from_bacnet(hass: HomeAssistant, mapping: Dict[str, Any]
             states = [str(s).strip().lower() for s in (mapping.get("mv_states") or []) if str(s).strip()]
             idx = as_int(value, 0)
             if idx < 1 or idx > len(states):
-                _LOGGER.warning("BACnet->HA climate hvac mode index out of range for %s: %r", ent, value)
+                _LOGGER.warning("BACnet->HA climate hvac mode index out of range for %s", ent)
+                _LOGGER.debug("Out-of-range hvac mode index for %s: %r", ent, value)
                 return
             hvac_mode = states[idx - 1]
         else:
@@ -221,7 +222,7 @@ async def forward_to_ha_from_bacnet(hass: HomeAssistant, mapping: Dict[str, Any]
             {"entity_id": ent, "hvac_mode": hvac_mode},
             blocking=False,
         )
-        _LOGGER.info("BACnet->HA climate.set_hvac_mode %s", {"entity_id": ent, "hvac_mode": hvac_mode})
+        _LOGGER.debug("BACnet->HA climate.set_hvac_mode %s", {"entity_id": ent, "hvac_mode": hvac_mode})
         return
 
     if action == "climate_temperature":
@@ -232,7 +233,7 @@ async def forward_to_ha_from_bacnet(hass: HomeAssistant, mapping: Dict[str, Any]
             {"entity_id": ent, "temperature": temperature},
             blocking=False,
         )
-        _LOGGER.info(
+        _LOGGER.debug(
             "BACnet->HA climate.set_temperature %s",
             {"entity_id": ent, "temperature": temperature},
         )
@@ -248,13 +249,13 @@ async def forward_to_ha_from_bacnet(hass: HomeAssistant, mapping: Dict[str, Any]
             {"entity_id": ent},
             blocking=False,
         )
-        _LOGGER.info("BACnet->HA %s.turn_%s %s", domain, "on" if on else "off", {"entity_id": ent})
+        _LOGGER.debug("BACnet->HA %s.turn_%s %s", domain, "on" if on else "off", {"entity_id": ent})
         return
 
     if domain == "cover":
         service = "open_cover" if truthy(value) else "close_cover"
         await hass.services.async_call("cover", service, {"entity_id": ent}, blocking=False)
-        _LOGGER.info("BACnet->HA cover.%s %s", service, {"entity_id": ent})
+        _LOGGER.debug("BACnet->HA cover.%s %s", service, {"entity_id": ent})
         return
 
     if domain in ("number", "input_number"):
@@ -265,7 +266,7 @@ async def forward_to_ha_from_bacnet(hass: HomeAssistant, mapping: Dict[str, Any]
             {"entity_id": ent, "value": val},
             blocking=False,
         )
-        _LOGGER.info("BACnet->HA %s.set_value %s", domain, {"entity_id": ent, "value": val})
+        _LOGGER.debug("BACnet->HA %s.set_value %s", domain, {"entity_id": ent, "value": val})
         return
 
     _LOGGER.debug("BACnet->HA write ignored for unsupported domain %s (%s)", domain, ent)
