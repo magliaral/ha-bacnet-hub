@@ -92,5 +92,16 @@
       "name": "Remove missing points",
       "description": "Removes the entities of points their controller no longer lists in its object list or reported as unknown object. Returns the number and ids of the removed entities."
     }
+  },
+  "exceptions": {
+    "write_rejected": {
+      "message": "{target}: the device rejected the write ({reason})"
+    },
+    "write_no_answer": {
+      "message": "{target}: the device did not answer the write"
+    },
+    "write_not_encodable": {
+      "message": "{target}: the value cannot be encoded for this object ({reason})"
+    }
   }
 }

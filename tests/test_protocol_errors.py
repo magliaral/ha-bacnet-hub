@@ -4,6 +4,7 @@ relies on."""
 from __future__ import annotations
 
 import ast
+import asyncio
 import socket
 from pathlib import Path
 
@@ -15,7 +16,9 @@ from bacpypes3.object import ObjectType
 from bacpypes3.pdu import Address
 from bacpypes3.primitivedata import ObjectIdentifier
 from bacpypes3.vendor import get_vendor_info
+from homeassistant.exceptions import HomeAssistantError
 
+from custom_components.bacnet_hub.client_runtime import _write_client_point_present_value
 from custom_components.bacnet_hub.protocol.errors import FailureKind, classify
 
 PROTOCOL_DIR = Path(__file__).resolve().parent.parent / "custom_components" / "bacnet_hub" / "protocol"
@@ -140,3 +143,38 @@ async def test_unanswered_request_ends_with_a_local_no_response_abort() -> None:
     assert excinfo.value.apduAbortRejectReason == AbortReason.noResponse
     assert classify(excinfo.value) is FailureKind.NO_ANSWER
 
+
+class _CountingProtocol(asyncio.DatagramProtocol):
+    def __init__(self) -> None:
+        self.received = 0
+
+    def datagram_received(self, data: bytes, addr: object) -> None:
+        self.received += 1
+
+
+@pytest.mark.loopback
+async def test_unanswered_write_is_reported_after_bacpypes3_stops_resending() -> None:
+    """bacpypes3 sends an unanswered request once per apduTimeout until its
+    retries are used up. A failure reported before that would leave a resend
+    in flight that could reach the device after a newer write."""
+    silent_port, client_port = _free_udp_ports(2)
+    loop = asyncio.get_running_loop()
+    transport, silent = await loop.create_datagram_endpoint(
+        _CountingProtocol, local_addr=("127.0.0.1", silent_port)
+    )
+    # 1 s x (3 + 1) = 4 s: longer than the hub's former 2.5 s write timeout
+    client = _app(101, client_port, apduTimeout=1000, numberOfApduRetries=3)
+    try:
+        with pytest.raises(HomeAssistantError) as excinfo:
+            await _write_client_point_present_value(
+                client, f"127.0.0.1:{silent_port}", "analog-value", 1, 5.0
+            )
+        sent_when_reported = silent.received
+        await asyncio.sleep(1.5)
+    finally:
+        client.close()
+        transport.close()
+
+    assert excinfo.value.translation_key == "write_no_answer"
+    assert sent_when_reported == 4
+    assert silent.received == sent_when_reported

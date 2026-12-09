@@ -179,6 +179,13 @@ written this way stays in the controller's priority array until it is
 released; releasing writes BACnet `Null` to that slot so the controller's own
 program takes over again.
 
+Every write is sent once. If the device refuses it or does not answer in
+time, the action fails with an error that names the object and the device's
+reason; the hub does not repeat the write. An unanswered write is resent by
+BACnet's own transaction handling (every 3 s, four tries in total), so an
+unreachable device is reported after about 12 s, when no copy of the write
+is left in flight.
+
 Release a point with the `bacnet_hub.release` service or with the bundled tile
 feature (see below). Commandable points expose two extra state attributes:
 

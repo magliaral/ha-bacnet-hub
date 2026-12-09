@@ -5,6 +5,7 @@ from typing import Any
 
 import pytest
 import voluptuous as vol
+from bacpypes3.apdu import Error
 from bacpypes3.basetypes import PriorityValue
 from bacpypes3.primitivedata import Null
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
@@ -42,15 +43,22 @@ def test_release_schema_rejects_invalid_priority(priority: Any) -> None:
 
 
 class FakeApp:
-    """Records write_property calls and answers RPM reads with canned values."""
+    """Records write_property calls (bacpypes3 0.1.1 signature, device errors
+    raised) and answers RPM reads with canned values."""
 
-    def __init__(self, rpm_values: dict[str, Any] | None = None) -> None:
+    def __init__(
+        self, rpm_values: dict[str, Any] | None = None, write_error: BaseException | None = None
+    ) -> None:
         self.calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
         self.rpm_values = rpm_values or {}
+        self.write_error = write_error
 
-    async def write_property(self, *args: Any, **kwargs: Any) -> str:
-        self.calls.append((args, kwargs))
-        return "ok"
+    async def write_property(
+        self, address: Any, objid: Any, prop: Any, value: Any, array_index: Any = None, priority: Any = None
+    ) -> None:
+        self.calls.append(((address, objid, prop, value), {"priority": priority}))
+        if self.write_error is not None:
+            raise self.write_error
 
     async def read_property_multiple(self, *args: Any) -> dict[str, Any]:
         return dict(self.rpm_values)
@@ -74,6 +82,17 @@ async def test_async_release_point_writes_null_at_priority() -> None:
     assert updates["present_value"] == 18.0
     assert updates["priority_array"] == [None] * 16
     assert updates["relinquish_default"] == 18.0
+
+
+async def test_release_refused_by_the_device_is_raised_as_home_assistant_error() -> None:
+    app = FakeApp(
+        write_error=Error(service_choice=15, errorClass="property", errorCode="writeAccessDenied")
+    )
+
+    with pytest.raises(HomeAssistantError, match="write-access-denied"):
+        await _async_release_point(app, "192.168.1.10", "analogOutput", 3, 8)
+
+    assert len(app.calls) == 1
 
 
 async def test_release_entity_without_priority_array_raises_validation_error() -> None:

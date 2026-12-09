@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import asyncio
+from types import SimpleNamespace
 from typing import Any, Callable
 
 import pytest
+from bacpypes3.apdu import AbortPDU, AbortReason, Error, RejectPDU, RejectReason
 from bacpypes3.basetypes import PropertyIdentifier
 from bacpypes3.constructeddata import Any as BacAny
 from bacpypes3.primitivedata import Null, ObjectIdentifier, Real
+from homeassistant.exceptions import HomeAssistantError
 
 from custom_components.bacnet_hub.client_runtime import (
     CLIENT_POINT_SCAN_LIMIT,
@@ -22,6 +26,7 @@ from custom_components.bacnet_hub.client_runtime import (
     _read_client_object_list,
     _read_remote_properties,
     _read_remote_property,
+    _transaction_seconds,
     _write_client_point_present_value,
 )
 
@@ -139,18 +144,26 @@ def test_point_extra_attributes() -> None:
 
 
 class FakeApp:
-    def __init__(self, fail_first_signatures: int = 0, present_value: Any = None) -> None:
+    """write_property and read_property with bacpypes3 0.1.1's signatures;
+    a device answer other than an ack is raised, as bacpypes3 does."""
+
+    def __init__(self, present_value: Any = None, write_error: BaseException | None = None) -> None:
         self.calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
         self.read_calls: list[tuple[Any, ...]] = []
         self.present_value = present_value
-        self._failures_left = fail_first_signatures
+        self.write_error = write_error
+        self.write_result: Any = None
 
-    async def write_property(self, *args: Any, **kwargs: Any) -> str:
-        self.calls.append((args, kwargs))
-        if self._failures_left > 0:
-            self._failures_left -= 1
-            raise TypeError("unsupported signature")
-        return "ok"
+    async def write_property(
+        self, address: Any, objid: Any, prop: Any, value: Any, array_index: Any = None, priority: Any = None
+    ) -> Any:
+        kwargs = {"priority": priority}
+        if array_index is not None:
+            kwargs["array_index"] = array_index
+        self.calls.append(((address, objid, prop, value), kwargs))
+        if self.write_error is not None:
+            raise self.write_error
+        return self.write_result
 
     async def read_property(self, *args: Any, array_index: Any = None) -> Any:
         self.read_calls.append(args)
@@ -159,32 +172,16 @@ class FakeApp:
 
 async def test_write_present_value_passes_priority_kwarg() -> None:
     app = FakeApp()
-    result = await _write_client_point_present_value(
+    await _write_client_point_present_value(
         app, "192.168.1.10", "analogOutput", 3, 21.5, priority=8
     )
-    assert result == "ok"
-    args, kwargs = app.calls[0]
-    assert args == ("192.168.1.10", "analogOutput,3", "presentValue", 21.5)
-    assert kwargs == {"priority": 8}
+    assert app.calls == [(("192.168.1.10", "analogOutput,3", "presentValue", 21.5), {"priority": 8})]
 
 
 async def test_write_present_value_without_priority() -> None:
     app = FakeApp()
     await _write_client_point_present_value(app, "192.168.1.10", "analogInput", 1, 42)
-    args, kwargs = app.calls[0]
-    assert args == ("192.168.1.10", "analogInput,1", "presentValue", 42)
-    assert kwargs == {}
-
-
-async def test_write_present_value_falls_back_to_positional_priority() -> None:
-    app = FakeApp(fail_first_signatures=1)
-    await _write_client_point_present_value(
-        app, "192.168.1.10", "binaryOutput", 2, "active", priority=10
-    )
-    assert len(app.calls) == 2
-    args, kwargs = app.calls[1]
-    assert args == ("192.168.1.10", "binaryOutput,2", "presentValue", "active", 10)
-    assert kwargs == {}
+    assert app.calls == [(("192.168.1.10", "analogInput,1", "presentValue", 42), {"priority": None})]
 
 
 async def test_write_present_value_relinquish_with_null() -> None:
@@ -197,12 +194,112 @@ async def test_write_present_value_relinquish_with_null() -> None:
     assert kwargs == {"priority": 8}
 
 
-async def test_write_present_value_raises_last_error() -> None:
-    app = FakeApp(fail_first_signatures=3)
-    with pytest.raises(TypeError):
+async def test_device_rejection_is_raised_as_home_assistant_error() -> None:
+    """F1: bacpypes3 raises the device's Error (a BaseException); it must
+    reach the caller as HomeAssistantError, not escape ``except Exception``."""
+    app = FakeApp(write_error=Error(service_choice=15, errorClass="property", errorCode="writeAccessDenied"))
+
+    with pytest.raises(HomeAssistantError) as excinfo:
         await _write_client_point_present_value(
-            app, "192.168.1.10", "analogOutput", 3, 1.0, priority=8
+            app, "192.168.1.10", "analogInput", 1, 5.0
         )
+
+    assert excinfo.value.translation_key == "write_rejected"
+    assert excinfo.value.translation_placeholders == {
+        "target": "analogInput,1 presentValue",
+        "reason": "property: write-access-denied",
+    }
+
+
+@pytest.mark.parametrize(
+    ("error", "key"),
+    [
+        (Error(service_choice=15, errorClass="property", errorCode="writeAccessDenied"), "write_rejected"),
+        (RejectPDU(1, RejectReason.parameterOutOfRange), "write_rejected"),
+        (AbortPDU(False, 1, AbortReason.noResponse), "write_no_answer"),
+        (TimeoutError(), "write_no_answer"),
+        (TypeError("unexpected"), "write_not_encodable"),
+    ],
+)
+async def test_failed_write_is_never_repeated(error: BaseException, key: str) -> None:
+    """F2: one WriteProperty per command; a second one, let alone with the
+    priority as array index, could command the device twice."""
+    app = FakeApp(write_error=error)
+
+    with pytest.raises(HomeAssistantError) as excinfo:
+        await _write_client_point_present_value(
+            app, "192.168.1.10", "binaryOutput", 2, "active", priority=10
+        )
+
+    assert excinfo.value.translation_key == key
+    assert app.calls == [(("192.168.1.10", "binaryOutput,2", "presentValue", "active"), {"priority": 10})]
+
+
+async def test_unanswered_write_is_reported_without_repeating_it() -> None:
+    app = FakeApp()
+
+    async def _silent(*args: Any, **kwargs: Any) -> None:
+        app.calls.append((args, kwargs))
+        await asyncio.Event().wait()
+
+    app.write_property = _silent
+    with pytest.raises(HomeAssistantError) as excinfo:
+        await _write_client_point_present_value(
+            app, "192.168.1.10", "analogOutput", 3, 1.0, priority=8, timeout=0.01
+        )
+
+    assert excinfo.value.translation_key == "write_no_answer"
+    assert len(app.calls) == 1
+
+
+@pytest.mark.parametrize("marker", ["-no object class-", "-no property type-"])
+async def test_value_bacpypes3_cannot_encode_is_reported(marker: str) -> None:
+    app = FakeApp()
+    app.write_result = marker
+
+    with pytest.raises(HomeAssistantError) as excinfo:
+        await _write_client_point_present_value(app, "192.168.1.10", "vendorType", 1, 1.0)
+
+    assert excinfo.value.translation_key == "write_not_encodable"
+
+
+async def test_value_the_property_type_rejects_is_reported() -> None:
+    # bacpypes3 casts the value to the property's datatype before sending
+    app = FakeApp(write_error=ValueError("could not convert string to float: 'warm'"))
+
+    with pytest.raises(HomeAssistantError) as excinfo:
+        await _write_client_point_present_value(app, "192.168.1.10", "analogOutput", 3, "warm")
+
+    assert excinfo.value.translation_key == "write_not_encodable"
+    assert excinfo.value.translation_placeholders == {
+        "target": "analogOutput,3 presentValue",
+        "reason": "not of the property's datatype",
+    }
+    assert "warm" not in str(excinfo.value)
+    assert len(app.calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("device", "seconds"),
+    [
+        (SimpleNamespace(apduTimeout=3000, numberOfApduRetries=3), 12.0),
+        (SimpleNamespace(apduTimeout=6000, numberOfApduRetries=0), 6.0),
+        (None, 12.0),  # bacpypes3's defaults
+    ],
+)
+def test_transaction_lasts_apdu_timeout_times_tries(device: Any, seconds: float) -> None:
+    assert _transaction_seconds(SimpleNamespace(device_object=device)) == seconds
+
+
+async def test_value_quoted_by_an_encoding_error_stays_out_of_the_warning(caplog) -> None:
+    app = FakeApp(write_error=ValueError("could not convert string to float: 'warm'"))
+
+    with caplog.at_level("WARNING"), pytest.raises(HomeAssistantError):
+        await _write_client_point_present_value(app, "192.168.1.10", "analogOutput", 3, "warm")
+
+    [record] = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert "warm" not in record.getMessage()
+    assert "analogOutput,3 presentValue" in record.getMessage()
 
 
 async def test_readback_returns_device_value_not_written_value() -> None:
@@ -621,3 +718,15 @@ async def test_object_list_element_returned_as_error_is_raised() -> None:
 
     with pytest.raises(ErrorRejectAbortNack):
         await _read_client_object_list(device, ADDRESS, 7)
+
+
+def test_write_failure_messages_match_the_english_translations() -> None:
+    import json
+    from pathlib import Path
+
+    from custom_components.bacnet_hub.client_runtime import _WRITE_FAILURE_MESSAGES
+
+    base = Path(__file__).resolve().parent.parent / "custom_components" / "bacnet_hub"
+    for name in ("strings.json", "translations/en.json"):
+        exceptions = json.loads((base / name).read_text(encoding="utf-8"))["exceptions"]
+        assert {key: value["message"] for key, value in exceptions.items()} == _WRITE_FAILURE_MESSAGES

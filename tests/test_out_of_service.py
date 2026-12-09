@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 import voluptuous as vol
-from bacpypes3.apdu import ErrorRejectAbortNack
+from bacpypes3.apdu import Error
 from bacpypes3.basetypes import ErrorType, StatusFlags
 from bacpypes3.primitivedata import Boolean
 from homeassistant.exceptions import HomeAssistantError
@@ -37,22 +37,32 @@ from custom_components.bacnet_hub.client_runtime import (
 from custom_components.bacnet_hub.const import DOMAIN
 
 
-class _Rejected(ErrorRejectAbortNack):
-    reason = "write-access-denied"
-
-    def __str__(self) -> str:
-        return "property: write-access-denied"
+def _rejected() -> Error:
+    return Error(service_choice=15, errorClass="property", errorCode="writeAccessDenied")
 
 
 class FakeApp:
-    def __init__(self, rpm_values: dict[str, Any] | None = None, write_result: Any = "ok") -> None:
+    """write_property with bacpypes3 0.1.1's signature; a device error is
+    raised, a marker string returned, as bacpypes3 does."""
+
+    def __init__(
+        self,
+        rpm_values: dict[str, Any] | None = None,
+        write_result: Any = None,
+        write_error: BaseException | None = None,
+    ) -> None:
         self.calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
         self.rpm_calls: list[tuple[Any, ...]] = []
         self.rpm_values = rpm_values or {}
         self.write_result = write_result
+        self.write_error = write_error
 
-    async def write_property(self, *args: Any, **kwargs: Any) -> Any:
-        self.calls.append((args, kwargs))
+    async def write_property(
+        self, address: Any, objid: Any, prop: Any, value: Any, array_index: Any = None, priority: Any = None
+    ) -> Any:
+        self.calls.append(((address, objid, prop, value), {"priority": priority}))
+        if self.write_error is not None:
+            raise self.write_error
         return self.write_result
 
     async def read_property_multiple(self, *args: Any) -> dict[str, Any]:
@@ -131,10 +141,10 @@ def test_map_rpm_result_handles_bacpypes3_tuples_and_errors() -> None:
 
 
 async def test_write_property_raises_on_device_rejection_without_retry() -> None:
-    app = FakeApp(write_result=_Rejected())
+    app = FakeApp(write_error=_rejected())
     with pytest.raises(HomeAssistantError, match="write-access-denied"):
         await _write_client_point_property(app, "192.168.1.10", "analog-input", 1, "outOfService", Boolean(1), priority=8)
-    # Rejected by the device: no further signature attempts.
+    # Rejected by the device: the write is not repeated.
     assert len(app.calls) == 1
 
 
@@ -157,7 +167,7 @@ async def test_set_point_out_of_service_writes_boolean_without_priority() -> Non
     args, kwargs = app.calls[0]
     assert args[:3] == ("192.168.1.10", "analog-input,1", "outOfService")
     assert isinstance(args[3], Boolean) and bool(args[3]) is True
-    assert kwargs == {}
+    assert kwargs == {"priority": None}
     assert updates == {"status_flags": ["out-of-service"], "present_value": 21.5}
     # The read-back covers statusFlags and presentValue only.
     assert app.rpm_calls[0][1:] == (["analog-input,1", ["statusFlags", "presentValue"]],)
@@ -200,7 +210,7 @@ async def test_entity_set_out_of_service_updates_cache_and_keeps_availability(mo
 async def test_entity_set_out_of_service_reports_device_error_with_entity_id(monkeypatch) -> None:
     import custom_components.bacnet_hub.client_point_entities as entities_module
 
-    hass = _seed_hass(FakeApp(write_result=_Rejected()), _AI_POINT)
+    hass = _seed_hass(FakeApp(write_error=_rejected()), _AI_POINT)
     monkeypatch.setattr(entities_module, "async_dispatcher_send", lambda *a, **k: None)
     entity = BacnetClientPointEntityBase(hass, "entry1", "client_5", 5, "ai_1", entity_domain="sensor")
     with pytest.raises(HomeAssistantError, match="sensor.bacnet_doi_5_ai_1: .*write-access-denied"):
@@ -368,7 +378,7 @@ async def test_entity_set_present_value_on_input_writes_without_priority(monkeyp
     args, kwargs = app.calls[0]
     assert args[:3] == ("192.168.1.10", "analog-input,1", "presentValue")
     assert args[3] == 2.0
-    assert kwargs == {}
+    assert kwargs == {"priority": None}
     # optimistic cache update until the read-back confirms
     assert _client_points_get(hass, "entry1", "client_5")["ai_1"]["present_value"] == 2.0
 

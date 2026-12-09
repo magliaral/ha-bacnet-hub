@@ -92,5 +92,16 @@
       "name": "Fehlende Punkte entfernen",
       "description": "Entfernt die Entities von Punkten, die ihr Controller nicht mehr in seiner Objektliste führt oder als unbekanntes Objekt gemeldet hat. Liefert die Anzahl und die entfernten Entity-IDs zurück."
     }
+  },
+  "exceptions": {
+    "write_rejected": {
+      "message": "{target}: Das Gerät hat den Schreibvorgang abgelehnt ({reason})"
+    },
+    "write_no_answer": {
+      "message": "{target}: Das Gerät hat auf den Schreibvorgang nicht geantwortet"
+    },
+    "write_not_encodable": {
+      "message": "{target}: Der Wert lässt sich für dieses Objekt nicht kodieren ({reason})"
+    }
   }
 }
