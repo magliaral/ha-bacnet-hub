@@ -30,7 +30,6 @@ from .sensor_entities import (
 )
 from .client_runtime import (
     CLIENT_DIAGNOSTIC_FIELDS,
-    CLIENT_DISCOVERY_TIMEOUT_SECONDS,
     CLIENT_REDISCOVERY_INTERVAL,
     HUB_DIAGNOSTIC_FIELDS,
     HUB_DIAGNOSTIC_SCAN_INTERVAL,
@@ -505,13 +504,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
     )
     entry.async_on_unload(unsub_rescan_signal)
 
-    try:
-        discovered_clients = await asyncio.wait_for(
-            _discover_remote_clients(server),
-            timeout=CLIENT_DISCOVERY_TIMEOUT_SECONDS + 1.0,
-        )
-    except Exception:
-        discovered_clients = []
+    discovered_clients = await _discover_remote_clients(server)
 
     discovered_by_instance: dict[int, str] = {}
     for client_instance, client_address in discovered_clients:
@@ -532,13 +525,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
         if not _is_current_server_ref():
             return
         live_server = hass.data.get(DOMAIN, {}).get("servers", {}).get(entry.entry_id)
-        try:
-            scan_clients = await asyncio.wait_for(
-                _discover_remote_clients(live_server),
-                timeout=CLIENT_DISCOVERY_TIMEOUT_SECONDS + 1.0,
-            )
-        except Exception:
-            scan_clients = []
+        scan_clients = await _discover_remote_clients(live_server)
 
         discovered_map: dict[int, str] = {}
         for client_instance, client_address in scan_clients:

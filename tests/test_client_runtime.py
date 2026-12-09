@@ -728,3 +728,41 @@ def test_write_failure_messages_match_the_english_translations() -> None:
     for name in ("strings.json", "translations/en.json"):
         exceptions = json.loads((base / name).read_text(encoding="utf-8"))["exceptions"]
         assert {key: value["message"] for key, value in exceptions.items()} == _WRITE_FAILURE_MESSAGES
+
+
+async def test_discovery_sends_one_native_who_is_and_skips_the_hub() -> None:
+    """F3: bacpypes3's who_is() already broadcasts globally and resolves after
+    its timeout; there is no second Who-Is and no outer timeout."""
+    from types import SimpleNamespace
+
+    from bacpypes3.apdu import IAmRequest
+    from bacpypes3.pdu import Address
+
+    from custom_components.bacnet_hub.client_runtime import (
+        CLIENT_DISCOVERY_TIMEOUT_SECONDS,
+        _discover_remote_clients,
+    )
+
+    def _i_am(instance: int, source: str) -> IAmRequest:
+        apdu = IAmRequest(
+            iAmDeviceIdentifier=ObjectIdentifier(f"device,{instance}"),
+            maxAPDULengthAccepted=1476,
+            segmentationSupported="noSegmentation",
+            vendorID=999,
+        )
+        apdu.pduSource = Address(source)
+        return apdu
+
+    calls: list[dict[str, Any]] = []
+    answers = [[], [_i_am(1031010, "192.168.1.10"), _i_am(8123, "192.168.1.2")]]
+
+    class App:
+        async def who_is(self, **kwargs: Any) -> list[Any]:
+            calls.append(kwargs)
+            return answers.pop()
+
+    server = SimpleNamespace(app=App(), instance=8123)
+
+    assert await _discover_remote_clients(server) == [(1031010, "192.168.1.10")]
+    assert await _discover_remote_clients(server) == []
+    assert calls == [{"timeout": CLIENT_DISCOVERY_TIMEOUT_SECONDS}] * 2

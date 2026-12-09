@@ -1675,35 +1675,14 @@ async def _discover_remote_clients(server: Any) -> list[tuple[int, str]]:
         _LOGGER.debug("Client discovery skipped: BACnet app not available")
         return []
 
-    responses: list[Any] = []
-
-    async def _who_is_attempt(label: str, **kwargs: Any) -> list[Any]:
-        try:
-            result = list(await app.who_is(**kwargs) or [])
-            _LOGGER.debug("Client discovery %s returned %d responses", label, len(result))
-            return result
-        except Exception:
-            _LOGGER.debug("Client discovery %s failed", label, exc_info=True)
-            return []
-
-    # Keep discovery simple and deterministic:
-    # 1) default BACpypes who_is()
-    # 2) explicit global broadcast (*:*)
-    responses.extend(
-        await _who_is_attempt(
-            "default",
-            timeout=CLIENT_DISCOVERY_TIMEOUT_SECONDS,
-        )
-    )
-
-    if not responses:
-        responses.extend(
-            await _who_is_attempt(
-                "global-broadcast(*:*)",
-                address=Address("*:*"),
-                timeout=CLIENT_DISCOVERY_TIMEOUT_SECONDS + 2.0,
-            )
-        )
+    # bacpypes3's who_is() sends a global broadcast and resolves with the
+    # collected I-Ams once its timeout has elapsed.
+    try:
+        responses = list(await app.who_is(timeout=CLIENT_DISCOVERY_TIMEOUT_SECONDS) or [])
+    except Exception:
+        _LOGGER.debug("Client discovery failed", exc_info=True)
+        return []
+    _LOGGER.debug("Client discovery returned %d responses", len(responses))
 
     local_instance = _to_int(getattr(server, "instance", None))
     clients: dict[tuple[int, str], tuple[int, str]] = {}
