@@ -10,7 +10,6 @@ from bacpypes3.primitivedata import Null, ObjectIdentifier, Real
 from homeassistant.exceptions import HomeAssistantError
 
 from custom_components.bacnet_hub.client_runtime import (
-    CLIENT_POINT_SCAN_LIMIT,
     DEFAULT_WRITE_PRIORITY,
     WRITE_PRIORITY_OPTIONS,
     _normalize_priority_array,
@@ -22,10 +21,10 @@ from custom_components.bacnet_hub.client_runtime import (
     _point_platform,
     _point_unique_id,
     _read_client_object_list,
-    _read_remote_properties,
-    _read_remote_property,
     _write_client_point_present_value,
 )
+from custom_components.bacnet_hub.protocol.object_list import POINT_SCAN_LIMIT
+from custom_components.bacnet_hub.protocol.reads import read_properties, read_property
 
 
 def test_write_priority_options() -> None:
@@ -296,7 +295,7 @@ async def test_readback_returns_device_value_not_written_value() -> None:
     await _write_client_point_present_value(
         app, "192.168.1.10", "binaryOutput", 2, "inactive", priority=8
     )
-    value = await _read_remote_property(
+    value = await read_property(
         app, "192.168.1.10", "binaryOutput,2", "presentValue"
     )
     assert value == "active"
@@ -502,7 +501,7 @@ def _analog_input_device(apdu: Any) -> Any:
 async def test_read_remote_properties_returns_device_values() -> None:
     app, _ = _stack_app(_analog_input_device)
 
-    values = await _read_remote_properties(app, ADDRESS, AI, ["presentValue", "units"])
+    values = await read_properties(app, ADDRESS, AI, ["presentValue", "units"])
 
     assert set(values) == {"presentValue", "units"}
     assert float(values["presentValue"]) == pytest.approx(21.5)
@@ -512,7 +511,7 @@ async def test_read_remote_properties_returns_device_values() -> None:
 async def test_read_remote_properties_uses_one_read_property_multiple() -> None:
     app, sent = _stack_app(_analog_input_device)
 
-    await _read_remote_properties(app, ADDRESS, AI, ["presentValue", "units"])
+    await read_properties(app, ADDRESS, AI, ["presentValue", "units"])
 
     assert [type(apdu).__name__ for apdu in sent] == ["ReadPropertyMultipleRequest"]
 
@@ -591,13 +590,13 @@ async def test_object_list_keeps_supported_point_objects_in_order() -> None:
 
 async def test_object_list_is_capped_at_the_point_scan_limit() -> None:
     device = FakeObjectListDevice(
-        [f"analog-input,{index}" for index in range(CLIENT_POINT_SCAN_LIMIT + 5)]
+        [f"analog-input,{index}" for index in range(POINT_SCAN_LIMIT + 5)]
     )
 
     result = await _read_client_object_list(device, ADDRESS, 7)
 
-    assert len(result.points) == CLIENT_POINT_SCAN_LIMIT
-    assert result.points[-1] == ("analog-input", CLIENT_POINT_SCAN_LIMIT - 1)
+    assert len(result.points) == POINT_SCAN_LIMIT
+    assert result.points[-1] == ("analog-input", POINT_SCAN_LIMIT - 1)
     assert result.complete is False
 
 
@@ -612,7 +611,7 @@ async def test_object_list_cut_at_the_limit_is_incomplete_even_with_few_points()
 
     result = await _read_client_object_list(device, ADDRESS, 7)
 
-    assert len(result.points) == CLIENT_POINT_SCAN_LIMIT - 100
+    assert len(result.points) == POINT_SCAN_LIMIT - 100
     assert result.complete is False
 
 
@@ -655,15 +654,15 @@ async def test_object_list_element_fallback_stops_at_the_point_scan_limit() -> N
     from bacpypes3.apdu import Error
 
     device = FakeObjectListDevice(
-        [f"analog-input,{index}" for index in range(CLIENT_POINT_SCAN_LIMIT + 7)],
+        [f"analog-input,{index}" for index in range(POINT_SCAN_LIMIT + 7)],
         whole_list_error=Error(service_choice=12, errorClass="property", errorCode="readAccessDenied"),
     )
 
     result = await _read_client_object_list(device, ADDRESS, 7)
 
-    assert len(result.points) == CLIENT_POINT_SCAN_LIMIT
+    assert len(result.points) == POINT_SCAN_LIMIT
     assert result.complete is False
-    assert device.element_reads == list(range(CLIENT_POINT_SCAN_LIMIT + 1))
+    assert device.element_reads == list(range(POINT_SCAN_LIMIT + 1))
 
 
 async def test_object_list_abort_is_raised_without_element_reads() -> None:

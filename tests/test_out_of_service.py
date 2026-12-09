@@ -27,13 +27,13 @@ from custom_components.bacnet_hub.client_point_entities import (
 from custom_components.bacnet_hub.client_runtime import (
     _async_set_point_out_of_service,
     _client_points_get,
-    _map_rpm_result,
     _parse_status_flags,
     _point_state_attributes,
     _status_flags_names,
     _to_bool,
     _write_client_point_property,
 )
+from custom_components.bacnet_hub.protocol.reads import map_rpm_result
 from custom_components.bacnet_hub.const import DOMAIN
 
 
@@ -131,10 +131,10 @@ def test_map_rpm_result_handles_bacpypes3_tuples_and_errors() -> None:
         (oid, PropertyIdentifier.minPresValue, None, ErrorType(errorClass="property", errorCode="unknown-property")),
         (oid, PropertyIdentifier.units, None, "degreesCelsius"),
     ]
-    mapped = _map_rpm_result(raw, ["presentValue", "minPresValue", "outOfService"])
+    mapped = map_rpm_result(raw, ["presentValue", "minPresValue", "outOfService"])
     assert mapped == {"presentValue": 21.5, "minPresValue": None}
-    assert _map_rpm_result({"presentValue": 1}, ["presentValue", "units"]) == {"presentValue": 1}
-    assert _map_rpm_result("garbage", ["presentValue"]) is None
+    assert map_rpm_result({"presentValue": 1}, ["presentValue", "units"]) == {"presentValue": 1}
+    assert map_rpm_result("garbage", ["presentValue"]) is None
 
 
 # --- generic write ---------------------------------------------------------------

@@ -22,6 +22,7 @@ from homeassistant.helpers.typing import StateType
 from .const import DOMAIN, KEY_CLIENT_POINT_ENTITIES, POINT_MISSING_KEY
 from .helpers.tasks import create_logged_task
 from .protocol.errors import FailureKind, classify
+from .protocol.reads import property_slug, read_properties, read_property
 from .protocol.throttle import PeerSilentError, RequestClass, request_class
 from .client_runtime import (
     CLIENT_COV_IAM_REFRESH_MIN_SECONDS,
@@ -51,7 +52,6 @@ from .client_runtime import (
     _point_native_value_from_payload,
     _point_state_attributes,
     _point_unique_id,
-    _property_slug,
     _safe_text,
     _sensor_device_class_from_unit,
     _status_flags_names,
@@ -66,8 +66,6 @@ from .client_runtime import (
     _hub_cov_registry,
     _open_cov_property_subscription,
     _open_cov_subscription_context,
-    _read_remote_properties,
-    _read_remote_property,
     _write_client_point_present_value,
 )
 
@@ -275,10 +273,10 @@ class BacnetClientPointBase:
 
     async def _async_read_back(self, app: Any, address: str, objid: str) -> dict[str, Any]:
         if not _point_has_priority_array(self._get_point()):
-            return {"present_value": await _read_remote_property(app, address, objid, "presentValue")}
+            return {"present_value": await read_property(app, address, objid, "presentValue")}
         # Commandable points: also refresh priorityArray and relinquishDefault
         # so the attributes stay in sync.
-        values = await _read_remote_properties(
+        values = await read_properties(
             app,
             address,
             objid,
@@ -920,7 +918,7 @@ class BacnetClientPointEntityBase(BacnetClientPointBase):
                 )
                 continue
 
-            key = _property_slug(prop)
+            key = property_slug(prop)
             if not key:
                 continue
             if key not in {

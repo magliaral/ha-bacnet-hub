@@ -8,12 +8,11 @@ from datetime import timedelta
 from typing import Any, Callable, Dict, NamedTuple
 
 from bacpypes3.apdu import (
-    AbortPDU,
     ErrorRejectAbortNack,
     SubscribeCOVPropertyRequest,
     SubscribeCOVRequest,
 )
-from bacpypes3.basetypes import ErrorType, PropertyIdentifier, PropertyReference
+from bacpypes3.basetypes import PropertyIdentifier, PropertyReference
 from bacpypes3.pdu import Address
 from bacpypes3.primitivedata import Boolean, Null, ObjectIdentifier
 from bacpypes3.service.cov import SubscriptionContextManager
@@ -36,7 +35,9 @@ from .const import (
 )
 from .helpers.bacnet import device_instance_from_identifier as _device_instance_from_identifier
 from .protocol.errors import FailureKind, classify
-from .protocol.throttle import RequestClass, answer_timeout, request_class
+from .protocol.object_list import POINT_SCAN_LIMIT, read_object_list
+from .protocol.reads import read_properties, read_property, read_property_any_objid
+from .protocol.throttle import RequestClass, request_class
 
 HUB_DIAGNOSTIC_FIELDS: list[tuple[str, str]] = [
     ("description", "Description"),
@@ -54,13 +55,6 @@ HUB_DIAGNOSTIC_FIELDS: list[tuple[str, str]] = [
 HUB_DIAGNOSTIC_SCAN_INTERVAL = timedelta(seconds=60)
 CLIENT_DISCOVERY_TIMEOUT_SECONDS = 3.0
 CLIENT_OBJECTLIST_SCAN_LIMIT = 16
-# Wait for a ReadPropertyMultiple answer this long after the request went
-# out, then fall back to single reads: some devices drop the service
-# silently while they answer ReadProperty. Every other request ends when
-# bacpypes3 ends its transaction (apduTimeout x (retries + 1)).
-CLIENT_RPM_ANSWER_SECONDS = 6.0
-# Only the first entries of a device's object list are imported as points.
-CLIENT_POINT_SCAN_LIMIT = 128
 CLIENT_REDISCOVERY_INTERVAL = timedelta(minutes=15)
 CLIENT_REFRESH_MIN_SECONDS = 55.0
 CLIENT_COV_LEASE_SECONDS = 600
@@ -758,13 +752,6 @@ def _point_native_value_from_payload(point: dict[str, Any]) -> StateType:
     return str(value)
 
 
-def _property_slug(value: Any) -> str:
-    text = str(value or "").strip().lower()
-    if "." in text:
-        text = text.split(".")[-1]
-    return re.sub(r"[^a-z0-9]+", "", text)
-
-
 def _point_has_priority_array(point: dict[str, Any]) -> bool:
     raw = point.get("has_priority_array")
     if isinstance(raw, bool):
@@ -989,112 +976,6 @@ def _merge_non_none(previous: dict[str, Any], current: dict[str, Any]) -> dict[s
     return merged
 
 
-async def _read_remote_property(
-    app: Any,
-    address: str,
-    objid: str,
-    prop: str,
-    array_index: int | None = None,
-) -> Any:
-    return await app.read_property(address, objid, prop, array_index=array_index)
-
-
-def _property_identifier_name(value: Any) -> str:
-    """Name of a bacpypes3 PropertyIdentifier (its str() is the number)."""
-    name = getattr(value, "attr", None)
-    if name:
-        return str(name)
-    try:
-        name = getattr(PropertyIdentifier(value), "attr", None)
-    except Exception:
-        name = None
-    return str(name or value)
-
-
-def _map_rpm_result(raw: Any, properties: list[str]) -> dict[str, Any] | None:
-    """Map a ReadPropertyMultiple result onto the requested property names.
-
-    bacpypes3 returns ``[(objid, propid, index, value), ...]`` with an
-    ``ErrorType`` as value for properties the device does not have; a dict
-    (test fakes, other wrappers) is accepted as is. Returns None when the
-    result has neither shape.
-    """
-    if isinstance(raw, dict):
-        return {prop: raw.get(prop) for prop in properties if prop in raw}
-    if not isinstance(raw, (list, tuple)):
-        return None
-    by_slug = {_property_slug(prop): prop for prop in properties}
-    mapped: dict[str, Any] = {}
-    for item in raw:
-        if not isinstance(item, (list, tuple)) or len(item) < 4:
-            continue
-        prop = by_slug.get(_property_slug(_property_identifier_name(item[1])))
-        if prop is None:
-            continue
-        value = item[3]
-        mapped[prop] = None if isinstance(value, ErrorType) else value
-    return mapped
-
-
-async def _read_remote_properties(
-    app: Any,
-    address: str,
-    objid: str,
-    properties: list[str],
-) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    unique_props: list[str] = []
-    seen: set[str] = set()
-    for prop in properties:
-        key = str(prop).strip()
-        if not key or key in seen:
-            continue
-        seen.add(key)
-        unique_props.append(key)
-
-    rpm = getattr(app, "read_property_multiple", None)
-    if callable(rpm):
-        # bacpypes3 takes a flat list: object identifier, its property list,
-        # next object identifier, ...
-        try:
-            with answer_timeout(CLIENT_RPM_ANSWER_SECONDS):
-                raw = await rpm(address, [objid, unique_props])
-        except (ErrorRejectAbortNack, Exception):
-            raw = None
-        mapped = _map_rpm_result(raw, unique_props)
-        if mapped is not None:
-            result.update(mapped)
-            if all(prop in result for prop in unique_props):
-                return result
-
-    for prop in unique_props:
-        if prop in result:
-            continue
-        try:
-            result[prop] = await _read_remote_property(app, address, objid, prop)
-        except (ErrorRejectAbortNack, Exception):
-            result[prop] = None
-    return result
-
-
-async def _read_remote_property_any_objid(
-    app: Any,
-    address: str,
-    objids: list[str],
-    prop: str,
-) -> Any:
-    last_err: BaseException | None = None
-    for objid in objids:
-        try:
-            return await _read_remote_property(app, address, objid, prop)
-        except (ErrorRejectAbortNack, Exception) as err:
-            last_err = err
-            continue
-    if last_err:
-        raise last_err
-    return None
-
-
 # write_property returns (does not raise) these when it cannot encode the
 # value: bacpypes3 knows no class for the object type or no type for the
 # property.
@@ -1208,7 +1089,7 @@ async def _async_release_point(
     )
     objid = f"{str(object_type)},{int(object_instance)}"
     with request_class(RequestClass.INTERACTIVE):
-        values = await _read_remote_properties(
+        values = await read_properties(
             app, address, objid, ["presentValue", "priorityArray", "relinquishDefault"]
         )
     # Failed reads come back as None; never clobber the cache with them.
@@ -1258,7 +1139,7 @@ async def _async_set_point_out_of_service(
     )
     objid = f"{str(object_type)},{int(object_instance)}"
     with request_class(RequestClass.INTERACTIVE):
-        values = await _read_remote_properties(
+        values = await read_properties(
             app, address, objid, ["statusFlags", "presentValue"]
         )
     return _status_updates_from_values(values)
@@ -1511,30 +1392,9 @@ async def _async_refresh_cov_subscription(context: Any) -> None:
             await property_subscription.refresh_subscription()
 
 
-async def _read_object_list_elements(
-    app: Any, address: str, device_obj: str
-) -> tuple[list[Any], int]:
-    """The first CLIENT_POINT_SCAN_LIMIT object-list entries, one read each,
-    and the length of the whole list.
-
-    Any element that cannot be read is raised instead of being skipped.
-    """
-
-    async def _element(index: int) -> Any:
-        return await _read_remote_property(
-            app, address, device_obj, "objectList", array_index=index
-        )
-
-    length = _to_int(await _element(0))
-    if length is None or length < 0:
-        raise ValueError(f"{device_obj} reports no object-list length")
-    entries = [await _element(index) for index in range(1, min(length, CLIENT_POINT_SCAN_LIMIT) + 1)]
-    return entries, length
-
-
 class ClientObjectList(NamedTuple):
-    """Supported point objects among the first CLIENT_POINT_SCAN_LIMIT
-    entries of a device's object list, in device order."""
+    """Supported point objects among the first POINT_SCAN_LIMIT entries of a
+    device's object list, in device order."""
 
     points: list[tuple[str, int]]
     # True when the device's whole object list was within the scan limit:
@@ -1556,24 +1416,7 @@ async def _read_client_object_list(
     complete list lacks as missing.
     """
     device_obj = f"device,{int(client_instance)}"
-    try:
-        raw_list = list(await app.read_object_list(address, device_obj))
-        total = len(raw_list)
-    except ErrorRejectAbortNack as err:
-        # bacpypes3 falls back to element reads only for the Abort reasons
-        # the standard prescribes (segmentation not supported, buffer
-        # overflow). Some devices refuse the whole array with an Error or a
-        # Reject instead; an Abort such as no-response means the device is
-        # not answering at all, so it is raised.
-        if isinstance(err, AbortPDU):
-            raise
-        _LOGGER.debug(
-            "Object list of %s (%s) refused as a whole (%s); reading it element by element",
-            device_obj,
-            address,
-            err,
-        )
-        raw_list, total = await _read_object_list_elements(app, address, device_obj)
+    raw_list, total = await read_object_list(app, address, device_obj)
     network_port = next(
         (
             inst
@@ -1583,7 +1426,7 @@ async def _read_client_object_list(
         None,
     )
     object_list: list[tuple[str, int]] = []
-    for item in raw_list[:CLIENT_POINT_SCAN_LIMIT]:
+    for item in raw_list[:POINT_SCAN_LIMIT]:
         parsed = _parse_object_list_item(item)
         if parsed is None:
             continue
@@ -1594,7 +1437,7 @@ async def _read_client_object_list(
         canonical_type = type_info[1]
         object_list.append((canonical_type, int(inst)))
     return ClientObjectList(
-        object_list, complete=total <= CLIENT_POINT_SCAN_LIMIT, network_port=network_port
+        object_list, complete=total <= POINT_SCAN_LIMIT, network_port=network_port
     )
 
 
@@ -1693,13 +1536,13 @@ async def _read_client_runtime(
 
     async def read_device(prop: str) -> Any:
         try:
-            return await _read_remote_property(app, address, device_obj, prop)
+            return await read_property(app, address, device_obj, prop)
         except (ErrorRejectAbortNack, Exception):
             return None
 
     async def read_network(prop: str, inst: int) -> Any:
         try:
-            return await _read_remote_property_any_objid(
+            return await read_property_any_objid(
                 app,
                 address,
                 [f"network-port,{inst}", f"networkPort,{inst}"],
@@ -1749,13 +1592,13 @@ async def _read_client_runtime(
     if net_object_identifier is None and network_port_instance == 1:
         try:
             list_len = _to_int(
-                await _read_remote_property(
+                await read_property(
                     app, address, device_obj, "objectList", array_index=0
                 )
             )
             if list_len and list_len > 0:
                 for idx in range(1, min(list_len, CLIENT_OBJECTLIST_SCAN_LIMIT) + 1):
-                    oid = await _read_remote_property(
+                    oid = await read_property(
                         app, address, device_obj, "objectList", array_index=idx
                     )
                     inst = _object_identifier_instance(oid, "network-port")
@@ -1850,7 +1693,7 @@ async def _read_client_point_payload(
     ]
     if type_slug in {"ai", "ao", "av"}:
         props.extend(["minPresValue", "maxPresValue", "resolution"])
-    values = await _read_remote_properties(app, address, objid, props)
+    values = await read_properties(app, address, objid, props)
     state_text_value = values.get("stateText")
     state_text: list[str] | None = None
     if isinstance(state_text_value, (list, tuple)):
