@@ -33,13 +33,13 @@ from .client_runtime import (
     _client_cov_unsupported,
     _client_device_info,
     _client_points_get,
+    _client_point_signal,
     _client_points_set,
     _client_points_signal,
     _client_rescan_signal,
     _coerce_present_value,
     _cov_process_identifier,
     _cov_unsupported_key,
-    _entry_points_signal,
     _entry_write_priority,
     _normalize_bacnet_unit,
     _normalize_priority_array,
@@ -122,7 +122,7 @@ class BacnetClientPointBase:
         self._point_key = str(point_key)
         self._entity_domain = str(entity_domain).strip().lower()
 
-        self._unsub_points_dispatcher: Callable[[], None] | None = None
+        self._unsub_points_dispatchers: list[Callable[[], None]] = []
         self._readback_task: asyncio.Task | None = None
 
         cache = _client_points_get(hass, entry_id, client_id).get(self._point_key, {})
@@ -149,18 +149,21 @@ class BacnetClientPointBase:
         )
 
     async def async_added_to_hass(self) -> None:
-        signal = _client_points_signal(self._entry_id, self._client_id)
-        self._unsub_points_dispatcher = async_dispatcher_connect(
-            self.hass,
-            signal,
-            self._handle_points_update,
-        )
+        # Device-wide updates (import, address change, device unavailable)
+        # and updates of this point alone (COV, read-back).
+        self._unsub_points_dispatchers = [
+            async_dispatcher_connect(self.hass, signal, self._handle_points_update)
+            for signal in (
+                _client_points_signal(self._entry_id, self._client_id),
+                _client_point_signal(self._entry_id, self._client_id, self._point_key),
+            )
+        ]
         self._handle_points_update()
 
     async def async_will_remove_from_hass(self) -> None:
-        if self._unsub_points_dispatcher is not None:
-            self._unsub_points_dispatcher()
-            self._unsub_points_dispatcher = None
+        for unsub in self._unsub_points_dispatchers:
+            unsub()
+        self._unsub_points_dispatchers = []
         if self._readback_task is not None and not self._readback_task.done():
             self._readback_task.cancel()
         self._readback_task = None
@@ -307,11 +310,12 @@ class BacnetClientPointBase:
             self._client_id,
             {self._point_key: point},
         )
-        async_dispatcher_send(self.hass, _client_points_signal(self._entry_id, self._client_id))
+        self._notify_point()
+
+    def _notify_point(self) -> None:
         async_dispatcher_send(
             self.hass,
-            _entry_points_signal(self._entry_id),
-            {"client_id": self._client_id},
+            _client_point_signal(self._entry_id, self._client_id, self._point_key),
         )
 
     async def _async_write_present_value(self, value: Any) -> None:
@@ -566,12 +570,12 @@ class BacnetClientPointEntityBase(BacnetClientPointBase):
             return
 
         _client_points_set(self.hass, self._entry_id, self._client_id, payload)
-        async_dispatcher_send(self.hass, _client_points_signal(self._entry_id, self._client_id))
-        async_dispatcher_send(
-            self.hass,
-            _entry_points_signal(self._entry_id),
-            {"client_id": self._client_id},
-        )
+        if all_points:
+            async_dispatcher_send(
+                self.hass, _client_points_signal(self._entry_id, self._client_id)
+            )
+        else:
+            self._notify_point()
 
     @callback
     def _handle_cov_reregister(self) -> None:
@@ -970,12 +974,7 @@ class BacnetClientPointEntityBase(BacnetClientPointBase):
                 self._client_id,
                 {self._point_key: point},
             )
-            async_dispatcher_send(self.hass, _client_points_signal(self._entry_id, self._client_id))
-            async_dispatcher_send(
-                self.hass,
-                _entry_points_signal(self._entry_id),
-                {"client_id": self._client_id},
-            )
+            self._notify_point()
 
             if key == "presentvalue" and not self._cov_covers_priority_properties():
                 self._schedule_priority_array_refresh(RequestClass.INTERACTIVE)

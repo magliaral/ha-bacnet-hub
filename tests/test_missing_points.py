@@ -6,8 +6,15 @@ from types import SimpleNamespace
 
 import custom_components.bacnet_hub as bacnet_hub_init
 import custom_components.bacnet_hub.client_point_entities as entities_module
-from custom_components.bacnet_hub.client_point_entities import BacnetClientPointEntityBase
-from custom_components.bacnet_hub.client_runtime import _client_points_get
+from custom_components.bacnet_hub.client_point_entities import (
+    BacnetClientPointBase,
+    BacnetClientPointEntityBase,
+)
+from custom_components.bacnet_hub.client_runtime import (
+    _client_point_signal,
+    _client_points_get,
+    _client_points_signal,
+)
 from custom_components.bacnet_hub.const import DOMAIN, POINT_MISSING_KEY
 
 
@@ -76,3 +83,40 @@ def test_remove_missing_points_removes_flagged_entities_only(monkeypatch) -> Non
     ]
     assert sorted(removed) == sorted(result)
     assert set(cache) == {"ai_1"}
+
+
+def test_single_point_updates_reach_only_that_entity(monkeypatch) -> None:
+    hass = _hass_with_points()
+    sent: list[str] = []
+    monkeypatch.setattr(entities_module, "async_dispatcher_send", lambda hass, signal, *a: sent.append(signal))
+    entity = BacnetClientPointEntityBase(hass, "entry1", "client_5", 5, "ai_1", entity_domain="sensor")
+    point_signal = _client_point_signal("entry1", "client_5", "ai_1")
+
+    entity._update_point_cache({"present_value": 4.0})
+    entity._set_client_points_unavailable(True, reason="cov_register_failed")
+    assert sent == [point_signal, point_signal]
+
+    sent.clear()
+    entity._set_client_points_unavailable(True, reason="bacnet_app_unavailable", all_points=True)
+    assert sent == [_client_points_signal("entry1", "client_5")]
+
+
+async def test_entity_follows_its_own_and_the_device_signal(monkeypatch) -> None:
+    hass = _hass_with_points()
+    connected: list[str] = []
+
+    def _connect(hass, signal, target):
+        connected.append(signal)
+        return lambda: connected.remove(signal)
+
+    monkeypatch.setattr(entities_module, "async_dispatcher_connect", _connect)
+    entity = BacnetClientPointEntityBase(hass, "entry1", "client_5", 5, "ai_1", entity_domain="sensor")
+    monkeypatch.setattr(entity, "_handle_points_update", lambda: None)
+
+    # the signal wiring of the shared base, without the COV runtime
+    await BacnetClientPointBase.async_added_to_hass(entity)
+    assert sorted(connected) == sorted(
+        [_client_points_signal("entry1", "client_5"), _client_point_signal("entry1", "client_5", "ai_1")]
+    )
+    await BacnetClientPointBase.async_will_remove_from_hass(entity)
+    assert connected == []

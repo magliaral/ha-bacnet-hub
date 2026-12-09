@@ -331,6 +331,11 @@ def _client_points_signal(entry_id: str, client_id: str) -> str:
     return f"{DOMAIN}_client_points_{entry_id}_{client_id}"
 
 
+def _client_point_signal(entry_id: str, client_id: str, point_key: str) -> str:
+    """Update of one point; only its entity listens."""
+    return f"{DOMAIN}_client_point_{entry_id}_{client_id}_{point_key}"
+
+
 def _entry_points_signal(entry_id: str) -> str:
     return f"{DOMAIN}_entry_points_{entry_id}"
 
