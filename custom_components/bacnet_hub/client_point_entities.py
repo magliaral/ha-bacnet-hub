@@ -6,6 +6,7 @@ import time
 from typing import Any, Callable
 
 from bacpypes3.apdu import ErrorRejectAbortNack
+from bacpypes3.primitivedata import ObjectIdentifier
 from homeassistant.components.binary_sensor import BinarySensorEntity
 from homeassistant.components.number import NumberEntity, NumberMode
 from homeassistant.components.select import SelectEntity
@@ -22,7 +23,7 @@ from homeassistant.helpers.typing import StateType
 from .const import DOMAIN, KEY_CLIENT_POINT_ENTITIES, POINT_MISSING_KEY
 from .helpers.tasks import create_logged_task
 from .protocol.errors import FailureKind, classify
-from .protocol.reads import property_slug, read_properties, read_property
+from .protocol.reads import device_reader, property_name
 from .protocol.throttle import PeerSilentError, RequestClass, request_class
 from .client_runtime import (
     CLIENT_COV_IAM_REFRESH_MIN_SECONDS,
@@ -44,7 +45,6 @@ from .client_runtime import (
     _entry_write_priority,
     _normalize_bacnet_unit,
     _normalize_priority_array,
-    _normalize_priority_slot,
     _point_entity_id,
     _point_has_priority_array,
     _point_is_commandable,
@@ -52,6 +52,7 @@ from .client_runtime import (
     _point_native_value_from_payload,
     _point_state_attributes,
     _point_unique_id,
+    _point_updates,
     _safe_text,
     _sensor_device_class_from_unit,
     _status_flags_names,
@@ -60,6 +61,7 @@ from .client_runtime import (
 )
 from .client_runtime import (
     CLIENT_COV_PROPERTY_SUBSCRIPTIONS_COMMANDABLE,
+    CLIENT_PRIORITY_PROPERTIES_READBACK,
     _async_refresh_cov_subscription,
     _async_release_point,
     _async_set_point_out_of_service,
@@ -259,40 +261,25 @@ class BacnetClientPointBase:
         cls: RequestClass,
     ) -> None:
         await asyncio.sleep(CLIENT_WRITE_READBACK_DELAY_SECONDS)
-        objid = f"{object_type},{int(object_instance)}"
+        # Commandable points: also refresh priorityArray and relinquishDefault
+        # so the attributes stay in sync.
+        properties = (
+            CLIENT_PRIORITY_PROPERTIES_READBACK
+            if _point_has_priority_array(self._get_point())
+            else ("presentValue",)
+        )
+        objid = ObjectIdentifier((object_type, int(object_instance)))
         try:
             with request_class(cls):
-                updates = await self._async_read_back(app, address, objid)
+                result = await device_reader(app, address).read([objid], properties)
         except (ErrorRejectAbortNack, Exception):
             _LOGGER.debug(
                 "presentValue read-back failed for %s", self._point_key, exc_info=True
             )
             return
+        updates = _point_updates(result.values(objid))
         if updates:
             self._update_point_cache(updates)
-
-    async def _async_read_back(self, app: Any, address: str, objid: str) -> dict[str, Any]:
-        if not _point_has_priority_array(self._get_point()):
-            return {"present_value": await read_property(app, address, objid, "presentValue")}
-        # Commandable points: also refresh priorityArray and relinquishDefault
-        # so the attributes stay in sync.
-        values = await read_properties(
-            app,
-            address,
-            objid,
-            ["presentValue", "priorityArray", "relinquishDefault"],
-        )
-        # Failed reads come back as None; never clobber the cache with them.
-        updates: dict[str, Any] = {}
-        if values.get("presentValue") is not None:
-            updates["present_value"] = values["presentValue"]
-        priority_array = _normalize_priority_array(values.get("priorityArray"))
-        if priority_array is not None:
-            updates["priority_array"] = priority_array
-        relinquish_default = _normalize_priority_slot(values.get("relinquishDefault"))
-        if relinquish_default is not None:
-            updates["relinquish_default"] = relinquish_default
-        return updates
 
     def _update_present_value_cache(self, value: Any) -> None:
         self._update_point_cache({"present_value": value})
@@ -814,15 +801,15 @@ class BacnetClientPointEntityBase(BacnetClientPointBase):
             )
             unsupported = _client_cov_unsupported(self.hass, self._entry_id, self._client_id)
             active: set[str] = set()
-            for property_name in wanted:
-                key = _cov_unsupported_key(object_identifier, property_name)
+            for wanted_property in wanted:
+                key = _cov_unsupported_key(object_identifier, wanted_property)
                 if key in unsupported:
                     continue
                 err = await _open_cov_property_subscription(
-                    self._cov_context, property_name
+                    self._cov_context, wanted_property
                 )
                 if err is None:
-                    active.add(property_name)
+                    active.add(wanted_property)
                     continue
                 kind = classify(err)
                 no_answer = kind is FailureKind.NO_ANSWER
@@ -836,7 +823,7 @@ class BacnetClientPointEntityBase(BacnetClientPointBase):
                     "falling back to polling for it",
                     self._client_instance,
                     "did not answer" if no_answer else "declined",
-                    property_name,
+                    wanted_property,
                     key.split(":", 1)[0],
                     "no response" if isinstance(err, TimeoutError) else err,
                 )
@@ -918,18 +905,16 @@ class BacnetClientPointEntityBase(BacnetClientPointBase):
                 )
                 continue
 
-            key = property_slug(prop)
-            if not key:
-                continue
+            key = property_name(prop)
             if key not in {
-                "presentvalue",
-                "statusflags",
-                "priorityarray",
+                "presentValue",
+                "statusFlags",
+                "priorityArray",
                 "description",
-                "objectname",
-                "statetext",
-                "activetext",
-                "inactivetext",
+                "objectName",
+                "stateText",
+                "activeText",
+                "inactiveText",
             }:
                 continue
 
@@ -937,23 +922,23 @@ class BacnetClientPointEntityBase(BacnetClientPointBase):
             if not point:
                 continue
 
-            if key == "presentvalue":
+            if key == "presentValue":
                 point["present_value"] = value
-            elif key == "statusflags":
+            elif key == "statusFlags":
                 names = _status_flags_names(value)
                 if names is None:
                     continue
                 point["status_flags"] = names
-            elif key == "priorityarray":
+            elif key == "priorityArray":
                 priority_array = _normalize_priority_array(value)
                 if priority_array is None:
                     continue
                 point["priority_array"] = priority_array
             elif key == "description":
                 point["description"] = _safe_text(value)
-            elif key == "objectname":
+            elif key == "objectName":
                 point["object_name"] = _safe_text(value)
-            elif key == "statetext":
+            elif key == "stateText":
                 if isinstance(value, (list, tuple)):
                     point["state_text"] = [str(item) for item in value]
                 else:
@@ -961,9 +946,9 @@ class BacnetClientPointEntityBase(BacnetClientPointBase):
                         point["state_text"] = [str(item) for item in list(value)]
                     except Exception:
                         pass
-            elif key == "activetext":
+            elif key == "activeText":
                 point["active_text"] = _safe_text(value)
-            elif key == "inactivetext":
+            elif key == "inactiveText":
                 point["inactive_text"] = _safe_text(value)
 
             _client_points_set(
@@ -974,7 +959,7 @@ class BacnetClientPointEntityBase(BacnetClientPointBase):
             )
             self._notify_point()
 
-            if key == "presentvalue" and not self._cov_covers_priority_properties():
+            if key == "presentValue" and not self._cov_covers_priority_properties():
                 self._schedule_priority_array_refresh(RequestClass.INTERACTIVE)
 
 

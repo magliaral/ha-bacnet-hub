@@ -23,6 +23,7 @@ from custom_components.bacnet_hub.client_point_entities import (
 )
 from custom_components.bacnet_hub.client_runtime import _async_release_point
 from custom_components.bacnet_hub.const import DOMAIN, KEY_CLIENT_POINT_ENTITIES
+from custom_components.bacnet_hub.protocol.reads import property_name
 
 
 def _fake_hass() -> SimpleNamespace:
@@ -60,8 +61,15 @@ class FakeApp:
         if self.write_error is not None:
             raise self.write_error
 
-    async def read_property_multiple(self, *args: Any) -> dict[str, Any]:
-        return dict(self.rpm_values)
+    async def read_property_multiple(self, address: Any, parameters: list[Any]) -> list[Any]:
+        """Answers like bacpypes3: (object, property, index, value) per
+        property the device has."""
+        return [
+            (obj, prop, None, self.rpm_values[property_name(prop)])
+            for obj, props in zip(parameters[0::2], parameters[1::2])
+            for prop in props
+            if property_name(prop) in self.rpm_values
+        ]
 
 
 async def test_async_release_point_writes_null_at_priority() -> None:

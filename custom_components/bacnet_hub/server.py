@@ -9,6 +9,7 @@ from typing import Any, Dict, Iterable, Optional
 
 from bacpypes3.app import Application
 from bacpypes3.errors import ExecutionError
+from bacpypes3.pdu import Address
 from bacpypes3.vendor import get_vendor_info
 from bacpypes3.object import ObjectType, PropertyIdentifier
 from bacpypes3.basetypes import IPMode, HostNPort, BDTEntry
@@ -30,6 +31,7 @@ from .helpers.bacnet import (
     prefix_to_netmask as _prefix_to_netmask,
 )
 from .publisher import BacnetPublisher
+from .protocol.reads import DeviceReader
 from .protocol.throttle import PeerThrottle
 from .const import (
     CONF_DEVICE_DESCRIPTION,
@@ -235,6 +237,8 @@ class HubApp(Application):
         # client_runtime.CovObjectSubscription.
         self._hub_cov_contexts: dict[tuple[Any, int, Any], Any] = {}
         self.throttle = PeerThrottle(lambda apdu: Application.request(self, apdu))
+        # What ReadPropertyMultiple learned per device (see protocol.reads).
+        self.device_readers: dict[Address, DeviceReader] = {}
 
     def close(self) -> None:
         self.throttle.close()
@@ -524,6 +528,11 @@ class BacnetHubServer:
             description=str(self.description),
             firmwareRevision=str(self.firmware_revision) if self.firmware_revision else None,
             applicationSoftwareVersion=str(self.application_software_version) if self.application_software_version else None,
+            # Answers to the hub's reads (object lists, ReadPropertyMultiple)
+            # may fill a whole BACnet/IP frame and up to 64 segments; the
+            # bacpypes3 defaults are 1024 bytes and 16 segments.
+            maxApduLengthAccepted=1476,
+            maxSegmentsAccepted=64,
         )
         self.device_object = device_object
         self.device_object_identifier = f"OBJECT_DEVICE:{self.instance}"

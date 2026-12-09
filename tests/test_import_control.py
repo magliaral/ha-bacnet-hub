@@ -13,7 +13,11 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 
 import custom_components.bacnet_hub.sensor as sensor_module
-from custom_components.bacnet_hub.client_runtime import ClientObjectList, _client_points_get
+from custom_components.bacnet_hub.client_runtime import (
+    ClientObjectList,
+    _client_cache_set,
+    _client_points_get,
+)
 from custom_components.bacnet_hub.const import DOMAIN, client_iam_signal
 from custom_components.bacnet_hub.protocol.throttle import PeerSilentError
 from custom_components.bacnet_hub.server import CLIENT_IAM_CACHE_KEY
@@ -52,18 +56,41 @@ async def setup(tmp_path, monkeypatch) -> AsyncIterator[SimpleNamespace]:
         discovered=[],
         retries=[],
         entry=FakeEntry(hass),
+        points=[("analog-input", 1)],
+        network_port=None,
+        database_revision=None,
+        object_list_reads=0,
+        unread_points=False,
+        device_data={},
     )
     state.release.set()
 
     async def _refresh(**kwargs: Any) -> None:
         state.refreshes.append(kwargs["client_instance"])
         state.addresses.append(kwargs["client_address"])
+        _client_cache_set(
+            hass,
+            ENTRY_ID,
+            kwargs["client_id"],
+            {"database_revision": state.database_revision, **state.device_data},
+        )
         await state.release.wait()
 
     async def _object_list(app: Any, address: str, instance: int) -> ClientObjectList:
+        state.object_list_reads += 1
         if state.object_list_error is not None:
             raise state.object_list_error
-        return ClientObjectList([("analog-input", 1)], complete=True)
+        return ClientObjectList(list(state.points), network_port=state.network_port)
+
+    async def _point_payloads(
+        app: Any, address: str, instance: int, objects: list[tuple[str, int]]
+    ) -> dict[str, dict[str, Any]]:
+        if state.unread_points:
+            return {}
+        return {
+            f"ai_{index}": {"point_key": f"ai_{index}", "type_slug": "ai", "object_instance": index}
+            for _, index in objects
+        }
 
     async def _discover(server: Any) -> list[tuple[int, str]]:
         return list(state.discovered)
@@ -74,6 +101,7 @@ async def setup(tmp_path, monkeypatch) -> AsyncIterator[SimpleNamespace]:
 
     monkeypatch.setattr(sensor_module, "_refresh_client_cache", _refresh)
     monkeypatch.setattr(sensor_module, "_read_client_object_list", _object_list)
+    monkeypatch.setattr(sensor_module, "_read_client_point_payloads", _point_payloads)
     monkeypatch.setattr(sensor_module, "_discover_remote_clients", _discover)
     monkeypatch.setattr(sensor_module, "async_call_later", _call_later)
 
@@ -219,3 +247,66 @@ async def test_first_import_of_a_device_is_retried_after_a_failure(setup) -> Non
     await _settle()
 
     assert [delay for delay, _ in setup.retries] == [10.0]
+
+
+async def _i_am(setup: SimpleNamespace) -> None:
+    async_dispatcher_send(
+        setup.hass, client_iam_signal(ENTRY_ID), {"instance": 5, "address": ADDRESS}
+    )
+    await _settle()
+
+
+async def test_every_listed_point_is_imported(setup) -> None:
+    """Acceptance criterion 1 at the importer: no cut anywhere."""
+    setup.points = [("analog-input", index) for index in range(400)]
+    await setup.start()
+
+    await _i_am(setup)
+
+    assert len(_client_points_get(setup.hass, ENTRY_ID, "client_5")) == 400
+
+
+async def test_unchanged_database_revision_spares_the_object_list(setup) -> None:
+    setup.database_revision = 7
+    await setup.start()
+
+    await _i_am(setup)
+    await _i_am(setup)
+    assert setup.object_list_reads == 1
+
+    setup.database_revision = 8
+    await _i_am(setup)
+    assert setup.object_list_reads == 2
+
+
+async def test_device_without_database_revision_reads_the_list_every_time(setup) -> None:
+    await setup.start()
+
+    await _i_am(setup)
+    await _i_am(setup)
+
+    assert setup.object_list_reads == 2
+
+
+async def test_import_with_unread_points_keeps_reading_the_list(setup) -> None:
+    setup.database_revision = 7
+    setup.unread_points = True
+    await setup.start()
+
+    await _i_am(setup)
+    setup.unread_points = False
+    await _i_am(setup)
+
+    assert setup.object_list_reads == 2
+    assert _client_points_get(setup.hass, ENTRY_ID, "client_5")
+
+
+async def test_network_port_named_by_the_object_list_is_read_at_once(setup) -> None:
+    setup.network_port = 2
+    await setup.start()
+
+    await _i_am(setup)
+    assert setup.refreshes == [5, 5]
+
+    await _i_am(setup)
+    assert setup.refreshes == [5, 5, 5]

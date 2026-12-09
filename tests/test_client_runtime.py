@@ -1,12 +1,11 @@
 from __future__ import annotations
 
-from typing import Any, Callable
+import asyncio
+from typing import Any
 
 import pytest
 from bacpypes3.apdu import AbortPDU, AbortReason, Error, RejectPDU, RejectReason
-from bacpypes3.basetypes import PropertyIdentifier
-from bacpypes3.constructeddata import Any as BacAny
-from bacpypes3.primitivedata import Null, ObjectIdentifier, Real
+from bacpypes3.primitivedata import Null, ObjectIdentifier
 from homeassistant.exceptions import HomeAssistantError
 
 from custom_components.bacnet_hub.client_runtime import (
@@ -23,8 +22,6 @@ from custom_components.bacnet_hub.client_runtime import (
     _read_client_object_list,
     _write_client_point_present_value,
 )
-from custom_components.bacnet_hub.protocol.object_list import POINT_SCAN_LIMIT
-from custom_components.bacnet_hub.protocol.reads import read_properties, read_property
 
 
 def test_write_priority_options() -> None:
@@ -291,15 +288,20 @@ async def test_readback_returns_device_value_not_written_value() -> None:
     # Priority 5 is active with "active": writing "inactive" at priority 8
     # does not change presentValue; the read-back must report the device
     # value, not the value that was written.
+    from bacpypes3.pdu import Address
+
+    from custom_components.bacnet_hub.protocol.reads import device_reader
+
     app = FakeApp(present_value="active")
     await _write_client_point_present_value(
         app, "192.168.1.10", "binaryOutput", 2, "inactive", priority=8
     )
-    value = await read_property(
-        app, "192.168.1.10", "binaryOutput,2", "presentValue"
-    )
-    assert value == "active"
-    assert app.read_calls == [("192.168.1.10", "binaryOutput,2", "presentValue")]
+    result = await device_reader(app, "192.168.1.10").read(["binary-output,2"], ["presentValue"])
+
+    assert result.values("binary-output,2") == {"presentValue": "active"}
+    assert app.read_calls == [
+        (Address("192.168.1.10"), ObjectIdentifier("binary-output,2"), "presentValue")
+    ]
 
 
 class FakeHass:
@@ -419,101 +421,9 @@ def test_client_device_info_legacy_core_uses_via_device(monkeypatch: pytest.Monk
     assert "via_device_id" not in fields
 
 
-# --- reads through bacpypes3's own client code --------------------------------
+# --- object list ----------------------------------------------------------------
 
 ADDRESS = "192.168.1.10"
-AI = "analog-input,0"
-
-
-def _stack_app(answer: Callable[[Any], Any]) -> tuple[Any, list[Any]]:
-    """A bacpypes3 Application without the network stack. Argument parsing,
-    request building and response decoding are bacpypes3's own; ``answer``
-    plays the device and every request that would go on the wire is kept."""
-    from bacpypes3.app import Application
-    from bacpypes3.vendor import get_vendor_info
-
-    app = Application.__new__(Application)
-    sent: list[Any] = []
-
-    async def _get_vendor_info(device_address: Any = None) -> Any:
-        return get_vendor_info(0)
-
-    async def _request(apdu: Any) -> Any:
-        sent.append(apdu)
-        return answer(apdu)
-
-    app.get_vendor_info = _get_vendor_info
-    app.request = _request
-    return app, sent
-
-
-def _analog_input_device(apdu: Any) -> Any:
-    """presentValue is 21.5, units are unknown to the device."""
-    from bacpypes3.apdu import (
-        Error,
-        ReadPropertyACK,
-        ReadPropertyMultipleACK,
-        ReadPropertyMultipleRequest,
-        ReadPropertyRequest,
-    )
-    from bacpypes3.basetypes import (
-        ErrorType,
-        ReadAccessResult,
-        ReadAccessResultElement,
-        ReadAccessResultElementChoice,
-    )
-
-    if isinstance(apdu, ReadPropertyMultipleRequest):
-        return ReadPropertyMultipleACK(
-            listOfReadAccessResults=[
-                ReadAccessResult(
-                    objectIdentifier=ObjectIdentifier(AI),
-                    listOfResults=[
-                        ReadAccessResultElement(
-                            propertyIdentifier="presentValue",
-                            readResult=ReadAccessResultElementChoice(
-                                propertyValue=BacAny(Real(21.5))
-                            ),
-                        ),
-                        ReadAccessResultElement(
-                            propertyIdentifier="units",
-                            readResult=ReadAccessResultElementChoice(
-                                propertyAccessError=ErrorType(
-                                    errorClass="property", errorCode="unknownProperty"
-                                )
-                            ),
-                        ),
-                    ],
-                )
-            ]
-        )
-    if isinstance(apdu, ReadPropertyRequest):
-        if apdu.propertyIdentifier == PropertyIdentifier.presentValue:
-            return ReadPropertyACK(
-                objectIdentifier=apdu.objectIdentifier,
-                propertyIdentifier=apdu.propertyIdentifier,
-                propertyValue=BacAny(Real(21.5)),
-            )
-        raise Error(service_choice=12, errorClass="property", errorCode="unknownProperty")
-    raise AssertionError(f"unexpected request: {apdu!r}")
-
-
-async def test_read_remote_properties_returns_device_values() -> None:
-    app, _ = _stack_app(_analog_input_device)
-
-    values = await read_properties(app, ADDRESS, AI, ["presentValue", "units"])
-
-    assert set(values) == {"presentValue", "units"}
-    assert float(values["presentValue"]) == pytest.approx(21.5)
-    assert values["units"] is None
-
-
-async def test_read_remote_properties_uses_one_read_property_multiple() -> None:
-    app, sent = _stack_app(_analog_input_device)
-
-    await read_properties(app, ADDRESS, AI, ["presentValue", "units"])
-
-    assert [type(apdu).__name__ for apdu in sent] == ["ReadPropertyMultipleRequest"]
 
 
 class FakeObjectListDevice:
@@ -523,21 +433,29 @@ class FakeObjectListDevice:
     does not deliver, which bacpypes3's read_object_list raises;
     ``whole_list_error`` is how the device refuses the whole array;
     ``refused_index`` is an element the device answers with an Error, which
-    bacpypes3 raises."""
+    bacpypes3 raises. Element reads yield to the loop once, so concurrent
+    reads overlap and are counted."""
 
     def __init__(
         self,
-        objects: list[str],
+        objects: list[Any],
         fail_index: int | None = None,
         whole_list_error: BaseException | None = None,
         refused_index: int | None = None,
+        length: Any = None,
     ) -> None:
-        self.objects = [ObjectIdentifier(item) for item in objects]
+        self.objects = [
+            ObjectIdentifier(item) if isinstance(item, str) and "," in item else item
+            for item in objects
+        ]
         self.fail_index = fail_index
         self.whole_list_error = whole_list_error
         self.refused_index = refused_index
+        self.length = len(self.objects) if length is None else length
         self.targets: set[str] = set()
         self.element_reads: list[int] = []
+        self.in_flight = 0
+        self.peak_in_flight = 0
 
     async def read_property(
         self, address: str, objid: Any, prop: str, array_index: int | None = None
@@ -545,8 +463,14 @@ class FakeObjectListDevice:
         assert prop == "objectList"
         self.targets.add(str(objid))
         self.element_reads.append(array_index)
+        self.in_flight += 1
+        self.peak_in_flight = max(self.peak_in_flight, self.in_flight)
+        try:
+            await asyncio.sleep(0)
+        finally:
+            self.in_flight -= 1
         if array_index == 0:
-            return len(self.objects)
+            return self.length
         if array_index == self.fail_index:
             raise TimeoutError
         if array_index == self.refused_index:
@@ -562,6 +486,21 @@ class FakeObjectListDevice:
         if self.fail_index is not None:
             raise TimeoutError
         return list(self.objects)
+
+
+def _large_device_objects(count: int) -> list[str]:
+    """``count`` objects: every third one a trend log, the rest points."""
+    kinds = ["analog-input", "binary-output", "trend-log"]
+    return [f"{kinds[index % 3]},{index}" for index in range(count)]
+
+
+def _supported(objects: list[str]) -> list[tuple[str, int]]:
+    points = []
+    for item in objects:
+        kind, instance = item.split(",")
+        if kind != "trend-log":
+            points.append((kind, int(instance)))
+    return points
 
 
 async def test_object_list_keeps_supported_point_objects_in_order() -> None:
@@ -583,36 +522,78 @@ async def test_object_list_keeps_supported_point_objects_in_order() -> None:
         ("binary-output", 3),
         ("multi-state-value", 2),
     ]
-    assert result.complete is True
     assert result.network_port == 1
     assert device.targets == {"device,1031010"}
 
 
-async def test_object_list_is_capped_at_the_point_scan_limit() -> None:
+async def test_object_list_has_no_entry_limit() -> None:
+    """Acceptance criterion 1: every supported object of a device becomes a
+    point, however long its object list is."""
+    objects = _large_device_objects(3500)
+    device = FakeObjectListDevice(objects)
+
+    result = await _read_client_object_list(device, ADDRESS, 7)
+
+    assert result.points == _supported(objects)
+    assert len(result.points) > 2000
+
+
+def _whole_list_refusals() -> list[Any]:
+    return [
+        Error(service_choice=12, errorClass="property", errorCode="readAccessDenied"),
+        RejectPDU(reason=RejectReason.unrecognizedService),
+        AbortPDU(True, 1, AbortReason.apduTooLong),
+        AbortPDU(True, 1, AbortReason.outOfResources),
+    ]
+
+
+@pytest.mark.parametrize(
+    "refusal", _whole_list_refusals(), ids=["error", "reject", "apdu-too-long", "out-of-resources"]
+)
+async def test_object_list_refused_as_a_whole_is_read_element_by_element(refusal: Any) -> None:
+    """Some devices refuse a whole-array read where bacpypes3 only falls
+    back for the Abort reasons the standard prescribes."""
     device = FakeObjectListDevice(
-        [f"analog-input,{index}" for index in range(POINT_SCAN_LIMIT + 5)]
+        ["device,7", "analog-input,0", "binary-output,3"], whole_list_error=refusal
     )
 
     result = await _read_client_object_list(device, ADDRESS, 7)
 
-    assert len(result.points) == POINT_SCAN_LIMIT
-    assert result.points[-1] == ("analog-input", POINT_SCAN_LIMIT - 1)
-    assert result.complete is False
+    assert result.points == [("analog-input", 0), ("binary-output", 3)]
+    assert sorted(device.element_reads) == [0, 1, 2, 3]
 
 
-async def test_object_list_cut_at_the_limit_is_incomplete_even_with_few_points() -> None:
-    """Completeness depends on the device's whole list, not on how many point
-    objects the first entries hold: a long list whose first entries are other
-    objects is still cut, so missing points must not be flagged."""
+async def test_object_list_element_fallback_reads_every_entry_with_four_in_flight() -> None:
+    objects = _large_device_objects(400)
     device = FakeObjectListDevice(
-        [f"trend-log,{index}" for index in range(100)]
-        + [f"analog-input,{index}" for index in range(100)]
+        objects,
+        whole_list_error=Error(service_choice=12, errorClass="property", errorCode="readAccessDenied"),
     )
 
     result = await _read_client_object_list(device, ADDRESS, 7)
 
-    assert len(result.points) == POINT_SCAN_LIMIT - 100
-    assert result.complete is False
+    assert result.points == _supported(objects)
+    assert sorted(device.element_reads) == list(range(401))
+    assert device.peak_in_flight == 4
+
+
+@pytest.mark.parametrize(
+    "abort",
+    [
+        AbortPDU(False, 1, AbortReason.noResponse),
+        AbortPDU(True, 1, AbortReason.bufferOverflow),
+        AbortPDU(True, 1, AbortReason.segmentationNotSupported),
+    ],
+    ids=["no-response", "buffer-overflow", "segmentation-not-supported"],
+)
+async def test_object_list_abort_is_raised_without_element_reads(abort: AbortPDU) -> None:
+    """No answer means the device is not answering; bacpypes3 has already
+    read the elements itself when it raises a size abort."""
+    device = FakeObjectListDevice(["analog-input,0"], whole_list_error=abort)
+
+    with pytest.raises(AbortPDU):
+        await _read_client_object_list(device, ADDRESS, 7)
+    assert device.element_reads == []
 
 
 async def test_object_list_read_failure_is_raised_instead_of_a_partial_list() -> None:
@@ -626,69 +607,16 @@ async def test_object_list_read_failure_is_raised_instead_of_a_partial_list() ->
         await _read_client_object_list(device, ADDRESS, 7)
 
 
-def _whole_list_refusals() -> list[Any]:
-    from bacpypes3.apdu import Error, RejectPDU, RejectReason
-
-    return [
-        Error(service_choice=12, errorClass="property", errorCode="readAccessDenied"),
-        RejectPDU(reason=RejectReason.unrecognizedService),
-    ]
-
-
-@pytest.mark.parametrize("refusal", _whole_list_refusals(), ids=["error", "reject"])
-async def test_object_list_refused_as_a_whole_is_read_element_by_element(refusal: Any) -> None:
-    """Some devices answer a whole-array read with an Error or Reject, where
-    bacpypes3 only falls back for the Abort reasons the standard prescribes."""
-    device = FakeObjectListDevice(
-        ["device,7", "analog-input,0", "binary-output,3"], whole_list_error=refusal
-    )
-
-    result = await _read_client_object_list(device, ADDRESS, 7)
-
-    assert result.points == [("analog-input", 0), ("binary-output", 3)]
-    assert result.complete is True
-    assert device.element_reads == [0, 1, 2, 3]
-
-
-async def test_object_list_element_fallback_stops_at_the_point_scan_limit() -> None:
-    from bacpypes3.apdu import Error
-
-    device = FakeObjectListDevice(
-        [f"analog-input,{index}" for index in range(POINT_SCAN_LIMIT + 7)],
-        whole_list_error=Error(service_choice=12, errorClass="property", errorCode="readAccessDenied"),
-    )
-
-    result = await _read_client_object_list(device, ADDRESS, 7)
-
-    assert len(result.points) == POINT_SCAN_LIMIT
-    assert result.complete is False
-    assert device.element_reads == list(range(POINT_SCAN_LIMIT + 1))
-
-
-async def test_object_list_abort_is_raised_without_element_reads() -> None:
-    """An Abort such as no-response means the device is not answering."""
-    from bacpypes3.apdu import AbortPDU, AbortReason
-
-    device = FakeObjectListDevice(
-        ["analog-input,0"], whole_list_error=AbortPDU(reason=AbortReason.noResponse)
-    )
-
-    with pytest.raises(AbortPDU):
-        await _read_client_object_list(device, ADDRESS, 7)
-    assert device.element_reads == []
-
-
 async def test_object_list_element_fallback_raises_instead_of_a_partial_list() -> None:
-    from bacpypes3.apdu import Error
-
     device = FakeObjectListDevice(
-        ["analog-input,0", "analog-input,1", "analog-input,2"],
-        fail_index=2,
+        [f"analog-input,{index}" for index in range(40)],
+        fail_index=17,
         whole_list_error=Error(service_choice=12, errorClass="property", errorCode="readAccessDenied"),
     )
 
     with pytest.raises(TimeoutError):
         await _read_client_object_list(device, ADDRESS, 7)
+    assert device.in_flight == 0
 
 
 async def test_object_list_element_refused_by_the_device_is_raised() -> None:
@@ -702,6 +630,35 @@ async def test_object_list_element_refused_by_the_device_is_raised() -> None:
 
     with pytest.raises(ErrorRejectAbortNack):
         await _read_client_object_list(device, ADDRESS, 7)
+
+
+@pytest.mark.parametrize(
+    ("objects", "length"),
+    [
+        (["analog-input,0", "-no property type-"], None),
+        (["analog-input,0", None], None),
+        (["analog-input,0"], "-no property type-"),
+    ],
+    ids=["entry-marker", "entry-none", "length"],
+)
+async def test_object_list_with_an_invalid_entry_is_invalid_as_a_whole(
+    objects: list[Any], length: Any
+) -> None:
+    """Nothing is imported or flagged as missing from a list that is not one."""
+    from custom_components.bacnet_hub.protocol.object_list import InvalidObjectListError
+
+    device = FakeObjectListDevice(objects, length=length)
+    refused = FakeObjectListDevice(
+        objects,
+        length=length,
+        whole_list_error=Error(service_choice=12, errorClass="property", errorCode="readAccessDenied"),
+    )
+
+    if length is None:
+        with pytest.raises(InvalidObjectListError):
+            await _read_client_object_list(device, ADDRESS, 7)
+    with pytest.raises(InvalidObjectListError):
+        await _read_client_object_list(refused, ADDRESS, 7)
 
 
 def test_write_failure_messages_match_the_english_translations() -> None:
@@ -752,3 +709,70 @@ async def test_discovery_sends_one_native_who_is_and_skips_the_hub() -> None:
     assert await _discover_remote_clients(server) == [(1031010, "192.168.1.10")]
     assert await _discover_remote_clients(server) == []
     assert calls == [{"timeout": CLIENT_DISCOVERY_TIMEOUT_SECONDS}] * 2
+
+
+class FakeDeviceDataApp:
+    """Answers ReadPropertyMultiple like bacpypes3 from a value table per
+    object; objects not in the table stay unanswered."""
+
+    def __init__(self, objects: dict[str, dict[str, Any]]) -> None:
+        self.objects = {ObjectIdentifier(objid): values for objid, values in objects.items()}
+        self.requests: list[list[str]] = []
+
+    async def read_property_multiple(self, address: Any, parameters: list[Any]) -> list[Any]:
+        from custom_components.bacnet_hub.protocol.reads import property_name
+
+        self.requests.append([str(objid) for objid in parameters[0::2]])
+        answers = []
+        for objid, props in zip(parameters[0::2], parameters[1::2]):
+            if objid not in self.objects:
+                raise TimeoutError
+            for prop in props:
+                value = self.objects[objid].get(property_name(prop))
+                if value is not None:
+                    answers.append((objid, prop, None, value))
+        return answers
+
+    async def read_property(self, *args: Any, **kwargs: Any) -> Any:
+        raise TimeoutError
+
+
+async def test_device_data_is_read_with_one_request_per_object() -> None:
+    from custom_components.bacnet_hub.client_runtime import _read_client_runtime
+
+    app = FakeDeviceDataApp(
+        {
+            "device,7": {
+                "objectName": "OPTA",
+                "objectIdentifier": ObjectIdentifier("device,7"),
+                "vendorName": "Arduino",
+                "firmwareRevision": "1.2",
+                "databaseRevision": 42,
+            },
+            "network-port,3": {
+                "objectIdentifier": ObjectIdentifier("network-port,3"),
+                "bacnetIPUDPPort": 47808,
+            },
+        }
+    )
+
+    data = await _read_client_runtime(app, 7, ADDRESS, network_port_instance_hint=3)
+
+    assert app.requests == [["device,7"], ["network-port,3"]]
+    assert data["online"] is True
+    assert data["has_network_object"] is True
+    assert data["database_revision"] == 42
+    assert data["device"]["vendor_name"] == "Arduino"
+    assert data["device"]["firmware_revision"] == "1.2"
+
+
+async def test_device_that_answers_nothing_is_offline() -> None:
+    from custom_components.bacnet_hub.client_runtime import _read_client_runtime
+
+    app = FakeDeviceDataApp({})
+
+    data = await _read_client_runtime(app, 7, ADDRESS)
+
+    assert data["online"] is False
+    assert data["has_device_object"] is False
+    assert app.requests == [["device,7"]]

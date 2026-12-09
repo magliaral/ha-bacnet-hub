@@ -125,6 +125,27 @@ async def test_hub_answers_who_is(loopback) -> None:
     ]
 
 
+async def test_hub_announces_full_frames_and_64_segments(loopback) -> None:
+    """Answers to the hub's own reads may use a whole BACnet/IP frame and up
+    to 64 segments."""
+    i_ams = await loopback.client.who_is(
+        HUB_INSTANCE, HUB_INSTANCE, loopback.hub, timeout=2
+    )
+    result = await loopback.client.read_property_multiple(
+        loopback.hub,
+        [
+            ObjectIdentifier(f"device,{HUB_INSTANCE}"),
+            ["max-apdu-length-accepted", "max-segments-accepted", "segmentation-supported"],
+        ],
+    )
+
+    assert [i_am.maxAPDULengthAccepted for i_am in i_ams] == [1476]
+    values = {str(prop): value for _, prop, _, value in result}
+    assert values["max-apdu-length-accepted"] == 1476
+    assert values["max-segments-accepted"] == 64
+    assert str(values["segmentation-supported"]) == "segmented-both"
+
+
 async def test_published_entity_value_is_readable(loopback) -> None:
     value = await loopback.client.read_property(loopback.hub, SETPOINT, "present-value")
 

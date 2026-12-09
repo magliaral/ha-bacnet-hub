@@ -1,68 +1,97 @@
-"""Reading a device's object list."""
+"""Reading a device's object list.
+
+bacpypes3's ``read_object_list`` reads the whole array and falls back to
+reading it element by element only for the Abort reasons the standard
+prescribes (buffer-overflow, segmentation-not-supported). Devices also
+refuse the whole array with an Error, a Reject, or an Abort apdu-too-long or
+out-of-resources; for those the list is read element by element here, with
+``WORKERS`` reads in flight.
+
+When bacpypes3's own element reads end with an Error, the elements are read
+once more here. That double read is rare and accepted: telling it apart
+would mean reimplementing bacpypes3's fallback.
+
+The whole list is returned or an exception is raised; a partial list never
+reaches the caller, which flags imported objects the list lacks as removed.
+Nothing limits the length of the list.
+"""
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 
-from bacpypes3.apdu import AbortPDU, ErrorRejectAbortNack
-
-from .reads import read_property
+from bacpypes3.apdu import AbortPDU, AbortReason, ErrorPDU, ErrorRejectAbortNack, RejectPDU
+from bacpypes3.primitivedata import ObjectIdentifier
 
 _LOGGER = logging.getLogger(__name__)
 
-# Only the first entries of a device's object list are imported as points.
-POINT_SCAN_LIMIT = 128
+WORKERS = 4
+"""Element reads in flight per object list."""
+
+_ELEMENT_FALLBACK_ABORTS = frozenset({AbortReason.apduTooLong, AbortReason.outOfResources})
 
 
-def _to_int(value: Any) -> int | None:
-    try:
-        return int(value)
-    except Exception:
-        return None
+class InvalidObjectListError(ValueError):
+    """The device answered with something that is not an object list."""
 
 
-async def _read_object_list_elements(
-    app: Any, address: str, device_obj: str
-) -> tuple[list[Any], int]:
-    """The first POINT_SCAN_LIMIT object-list entries, one read each,
-    and the length of the whole list.
+def _reads_elements_after(err: ErrorRejectAbortNack) -> bool:
+    if isinstance(err, (ErrorPDU, RejectPDU)):
+        return True
+    return isinstance(err, AbortPDU) and err.apduAbortRejectReason in _ELEMENT_FALLBACK_ABORTS
 
-    Any element that cannot be read is raised instead of being skipped.
-    """
 
+async def _read_elements(app: Any, address: str, device_id: ObjectIdentifier) -> list[Any]:
     async def _element(index: int) -> Any:
-        return await read_property(
-            app, address, device_obj, "objectList", array_index=index
-        )
+        value = await app.read_property(address, device_id, "objectList", array_index=index)
+        if isinstance(value, ErrorRejectAbortNack):
+            raise value  # bacpypes3 may return the answer instead of raising it
+        return value
 
-    length = _to_int(await _element(0))
-    if length is None or length < 0:
-        raise ValueError(f"{device_obj} reports no object-list length")
-    entries = [await _element(index) for index in range(1, min(length, POINT_SCAN_LIMIT) + 1)]
-    return entries, length
+    length = await _element(0)
+    if isinstance(length, bool) or not isinstance(length, int) or length < 0:
+        raise InvalidObjectListError(f"{device_id} reports no object-list length")
+    results: list[Any] = [None] * length
+    indexes = iter(range(length))
 
+    async def _worker() -> None:
+        for index in indexes:
+            results[index] = await _element(index + 1)
 
-async def read_object_list(app: Any, address: str, device_obj: str) -> tuple[list[Any], int]:
-    """A device's object-list entries and the length of the whole list.
-
-    A failed read is raised.
-    """
+    tasks = [asyncio.ensure_future(_worker()) for _ in range(min(WORKERS, length))]
     try:
-        raw_list = list(await app.read_object_list(address, device_obj))
-        return raw_list, len(raw_list)
+        await asyncio.gather(*tasks)
+    except BaseException:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+    return results
+
+
+async def read_object_list(app: Any, address: str, device_instance: int) -> list[ObjectIdentifier]:
+    """Every entry of a device's object list, in device order.
+
+    Raises the device's answer or the missing answer, and
+    ``InvalidObjectListError`` when an entry is no object identifier.
+    """
+    device_id = ObjectIdentifier(("device", int(device_instance)))
+    try:
+        entries = list(await app.read_object_list(address, device_id))
     except ErrorRejectAbortNack as err:
-        # bacpypes3 falls back to element reads only for the Abort reasons
-        # the standard prescribes (segmentation not supported, buffer
-        # overflow). Some devices refuse the whole array with an Error or a
-        # Reject instead; an Abort such as no-response means the device is
-        # not answering at all, so it is raised.
-        if isinstance(err, AbortPDU):
+        # An Abort such as no-response means the device is not answering.
+        if not _reads_elements_after(err):
             raise
         _LOGGER.debug(
             "Object list of %s (%s) refused as a whole (%s); reading it element by element",
-            device_obj,
+            device_id,
             address,
             err,
         )
-        return await _read_object_list_elements(app, address, device_obj)
+        entries = await _read_elements(app, address, device_id)
+    for entry in entries:
+        if not isinstance(entry, ObjectIdentifier):
+            raise InvalidObjectListError(f"{device_id} lists {entry!r}")
+    return entries

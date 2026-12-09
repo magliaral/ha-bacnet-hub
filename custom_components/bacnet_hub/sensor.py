@@ -23,6 +23,7 @@ from .const import (
 )
 from .client_point_entities import BacnetClientPointSensor
 from .helpers.tasks import create_logged_task
+from .protocol.reads import device_reader
 from .protocol.throttle import PeerSilentError
 from .sensor_entities import (
     BacnetClientDetailSensor,
@@ -50,15 +51,15 @@ from .client_runtime import (
     _to_int,
 )
 from .client_runtime import (
+    PartialPointRead,
     _discover_remote_clients,
     _read_client_object_list,
-    _read_client_point_payload,
+    _read_client_point_payloads,
     _refresh_client_cache,
 )
 
 _LOGGER = logging.getLogger(__name__)
 CLIENT_IAM_CACHE_KEY = "client_iam_cache"
-CLIENT_POINT_IMPORT_MAX_PARALLEL = 8
 CLIENT_SCAN_MAX_PARALLEL = 4
 # A point import that failed transiently is retried for that device after
 # this delay, doubled per further failure up to the maximum; a successful
@@ -68,7 +69,14 @@ CLIENT_IMPORT_RETRY_MAX_SECONDS = 900.0
 
 
 class _ClientPointImportTransientError(RuntimeError):
-    """Point import temporarily unavailable (e.g. stale client endpoint)."""
+    """Point import temporarily unavailable (e.g. stale client endpoint).
+
+    ``entities`` are the entities of points read before it stopped.
+    """
+
+    def __init__(self, message: str, entities: list[SensorEntity] | None = None) -> None:
+        super().__init__(message)
+        self.entities = entities or []
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities):
@@ -108,6 +116,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
     client_iam_pending: dict[int, str] = {}
     import_retry_delay: dict[int, float] = {}
     import_retry_unsubs: dict[int, Any] = {}
+    # databaseRevision of each device's last import that read every listed
+    # point; an unchanged revision spares a rescan the object list.
+    imported_database_revision: dict[int, int] = {}
 
     def _is_current_server_ref() -> bool:
         current = hass.data.get(DOMAIN, {}).get("servers", {}).get(entry.entry_id)
@@ -252,6 +263,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
 
         point_cache = _client_points_get(hass, entry.entry_id, client_id)
         existing_point_keys = set(point_cache.keys()) if only_new else set()
+        database_revision = _to_int(
+            _client_cache_get(hass, entry.entry_id, client_id).get("database_revision")
+        )
+        if (
+            only_new
+            and database_revision is not None
+            and imported_database_revision.get(instance) == database_revision
+        ):
+            _LOGGER.debug("Object list of client %s unchanged; import skipped", instance)
+            return _client_point_entities(instance, client_id, point_cache)
 
         try:
             read_list = await _read_client_object_list(app, address, instance)
@@ -266,6 +287,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
                 f"object-list read failed for {instance} ({address})"
             ) from err
         object_list = read_list.points
+        # Objects isolated by failed batch reads get another chance now.
+        device_reader(app, address).reset_quarantine()
         if read_list.network_port is not None:
             client_network_port_hints[client_id] = read_list.network_port
         if not object_list:
@@ -277,9 +300,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
             return []
 
         payload: dict[str, dict[str, Any]] = {}
+        stopped: PartialPointRead | None = None
         per_type_counts: dict[str, int] = {}
         read_candidates = 0
-        reads_to_run: list[tuple[str, int, str]] = []
+        reads_to_run: list[tuple[str, int]] = []
         listed_point_keys: set[str] = set()
         for object_type, object_instance in object_list:
             supported = _supported_point_type(object_type)
@@ -292,84 +316,55 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
             if only_new and point_key in existing_point_keys and not was_missing:
                 continue
             read_candidates += 1
-            reads_to_run.append((canonical_type, int(object_instance), point_key))
+            reads_to_run.append((canonical_type, int(object_instance)))
 
         # Objects the device no longer lists: flag them so their entities stop
-        # subscribing and bacnet_hub.remove_missing_points can drop them. A
-        # list cut at the scan limit proves nothing, so skip then.
-        if read_list.complete:
-            missing_payload: dict[str, dict[str, Any]] = {}
-            for point_key, raw_point in point_cache.items():
-                if point_key in listed_point_keys or (raw_point or {}).get(POINT_MISSING_KEY):
-                    continue
-                point = dict(raw_point or {})
-                point[POINT_MISSING_KEY] = True
-                point["_cov_unavailable"] = True
-                point["_cov_unavailable_reason"] = "object_missing"
-                missing_payload[str(point_key)] = point
-            if missing_payload:
-                _LOGGER.info(
-                    "Client %s (%s) no longer lists %d imported point(s): %s",
-                    instance,
-                    address,
-                    len(missing_payload),
-                    sorted(missing_payload),
-                )
-                _client_points_set(hass, entry.entry_id, client_id, missing_payload)
-                async_dispatcher_send(hass, _client_points_signal(entry.entry_id, client_id))
-
-        sem = asyncio.Semaphore(CLIENT_POINT_IMPORT_MAX_PARALLEL)
-
-        async def _read_one(
-            object_type: str,
-            object_instance: int,
-            default_point_key: str,
-        ) -> tuple[str, dict[str, Any]] | None:
-            async with sem:
-                try:
-                    point = await _read_client_point_payload(
-                        app,
-                        address,
-                        instance,
-                        object_type,
-                        int(object_instance),
-                    )
-                except (ErrorRejectAbortNack, Exception):
-                    return None
-            point_key = str(point.get("point_key") or default_point_key).strip()
-            if not point_key:
-                return None
-            return point_key, point
+        # subscribing and bacnet_hub.remove_missing_points can drop them.
+        missing_payload: dict[str, dict[str, Any]] = {}
+        for point_key, raw_point in point_cache.items():
+            if point_key in listed_point_keys or (raw_point or {}).get(POINT_MISSING_KEY):
+                continue
+            point = dict(raw_point or {})
+            point[POINT_MISSING_KEY] = True
+            point["_cov_unavailable"] = True
+            point["_cov_unavailable_reason"] = "object_missing"
+            missing_payload[str(point_key)] = point
+        if missing_payload:
+            _LOGGER.info(
+                "Client %s no longer lists %d imported point(s)",
+                instance,
+                len(missing_payload),
+            )
+            _LOGGER.debug("Client %s no longer lists %s", instance, sorted(missing_payload))
+            _client_points_set(hass, entry.entry_id, client_id, missing_payload)
+            async_dispatcher_send(hass, _client_points_signal(entry.entry_id, client_id))
 
         if reads_to_run:
-            # Plain gather over coroutines: awaited right here, so these must
-            # not land in HA's setup-tracked task set.
-            read_results = await asyncio.gather(
-                *(
-                    _read_one(obj_type, obj_inst, default_key)
-                    for obj_type, obj_inst, default_key in reads_to_run
-                ),
-                return_exceptions=True,
-            )
-            for result in read_results:
-                if isinstance(result, asyncio.CancelledError):
-                    raise result
-                if isinstance(result, BaseException):
-                    _LOGGER.debug(
-                        "Client point read failed for %s (%s)",
-                        instance,
-                        address,
-                        exc_info=result,
-                    )
-                    continue
-                if result is None:
-                    continue
-                point_key, point = result
-                payload[point_key] = point
-                type_slug = str(point.get("type_slug") or "").strip() or "unknown"
-                per_type_counts[type_slug] = int(per_type_counts.get(type_slug, 0)) + 1
+            try:
+                payload = await _read_client_point_payloads(app, address, instance, reads_to_run)
+            except PartialPointRead as err:
+                # Keep what was read; the retry reads the rest.
+                stopped = err
+                payload = err.payloads
+            except (ErrorRejectAbortNack, Exception) as err:
+                _LOGGER.debug(
+                    "Client point read failed for %s (%s)", instance, address, exc_info=True
+                )
+                raise _ClientPointImportTransientError(
+                    f"point read failed for {instance} ({address})"
+                ) from err
+        for point in payload.values():
+            type_slug = str(point.get("type_slug") or "").strip() or "unknown"
+            per_type_counts[type_slug] = int(per_type_counts.get(type_slug, 0)) + 1
+
+        if database_revision is not None and len(payload) == read_candidates:
+            imported_database_revision[instance] = database_revision
 
         if not payload:
+            if stopped is not None:
+                raise _ClientPointImportTransientError(
+                    f"point read stopped for {instance}"
+                ) from stopped
             if read_candidates > 0:
                 _LOGGER.debug("Client point import yielded no payload for %s (%s)", instance, address)
             return []
@@ -385,7 +380,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
         _client_points_set(hass, entry.entry_id, client_id, payload)
         async_dispatcher_send(hass, _client_points_signal(entry.entry_id, client_id))
         async_dispatcher_send(hass, _entry_points_signal(entry.entry_id), {"client_id": client_id})
-        return _client_point_entities(instance, client_id, _client_points_get(hass, entry.entry_id, client_id))
+        entities = _client_point_entities(
+            instance, client_id, _client_points_get(hass, entry.entry_id, client_id)
+        )
+        if stopped is not None:
+            raise _ClientPointImportTransientError(
+                f"point read stopped for {instance}", entities
+            ) from stopped
+        return entities
 
     def _update_client_point_addresses(client_id: str, client_address: str) -> bool:
         address = str(client_address or "").strip()
@@ -479,8 +481,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
                 is_online,
                 had_cov_unavailable_points,
             )
-        if bool(cache.get("has_network_object")):
-            new_entities.extend(_client_entities(instance, latest_address, include_network=True))
+        network_port_before = client_network_port_hints.get(client_id)
         try:
             imported_point_entities = await _import_client_points(
                 instance,
@@ -490,6 +491,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
             new_entities.extend(imported_point_entities)
             _import_succeeded(instance)
         except _ClientPointImportTransientError as err:
+            new_entities.extend(err.entities)
             _schedule_import_retry(instance, err)
         except (ErrorRejectAbortNack, Exception):
             _LOGGER.debug(
@@ -498,6 +500,22 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
                 latest_address,
                 exc_info=True,
             )
+        if client_network_port_hints.get(client_id) != network_port_before:
+            # The object list named the device's network-port object; read
+            # its data now instead of at the next refresh.
+            await _refresh_client_cache(
+                hass=hass,
+                entry_id=entry.entry_id,
+                client_id=client_id,
+                client_instance=instance,
+                client_address=latest_address,
+                network_port_hints=client_network_port_hints,
+                client_targets=client_targets,
+                force=True,
+            )
+            cache = _client_cache_get(hass, entry.entry_id, client_id)
+        if bool(cache.get("has_network_object")):
+            new_entities.extend(_client_entities(instance, latest_address, include_network=True))
 
         _update_client_point_addresses(client_id, latest_address)
         if new_entities:

@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 import voluptuous as vol
 from bacpypes3.apdu import Error
-from bacpypes3.basetypes import ErrorType, StatusFlags
+from bacpypes3.basetypes import StatusFlags
 from bacpypes3.primitivedata import Boolean
 from homeassistant.exceptions import HomeAssistantError
 
@@ -33,7 +33,7 @@ from custom_components.bacnet_hub.client_runtime import (
     _to_bool,
     _write_client_point_property,
 )
-from custom_components.bacnet_hub.protocol.reads import map_rpm_result
+from custom_components.bacnet_hub.protocol.reads import property_name
 from custom_components.bacnet_hub.const import DOMAIN
 
 
@@ -65,9 +65,19 @@ class FakeApp:
             raise self.write_error
         return self.write_result
 
-    async def read_property_multiple(self, *args: Any) -> dict[str, Any]:
-        self.rpm_calls.append(args)
-        return dict(self.rpm_values)
+    async def read_property_multiple(self, address: Any, parameters: list[Any]) -> list[Any]:
+        """Answers like bacpypes3: (object, property, index, value) per
+        property the device has."""
+        objects, properties = parameters[0::2], parameters[1::2]
+        self.rpm_calls.append(
+            (address, [(str(obj), [property_name(p) for p in props]) for obj, props in zip(objects, properties)])
+        )
+        return [
+            (obj, prop, None, self.rpm_values[property_name(prop)])
+            for obj, props in zip(objects, properties)
+            for prop in props
+            if property_name(prop) in self.rpm_values
+        ]
 
 
 # --- helpers ------------------------------------------------------------------
@@ -121,22 +131,6 @@ def test_point_state_attributes_sensor_and_switch() -> None:
     assert "priority_array" not in _point_state_attributes({"type_slug": "ai", "priority_array": [None] * 16})
 
 
-def test_map_rpm_result_handles_bacpypes3_tuples_and_errors() -> None:
-    from bacpypes3.basetypes import PropertyIdentifier
-    from bacpypes3.primitivedata import ObjectIdentifier
-
-    oid = ObjectIdentifier("analog-input,1")
-    raw = [
-        (oid, PropertyIdentifier.presentValue, None, 21.5),
-        (oid, PropertyIdentifier.minPresValue, None, ErrorType(errorClass="property", errorCode="unknown-property")),
-        (oid, PropertyIdentifier.units, None, "degreesCelsius"),
-    ]
-    mapped = map_rpm_result(raw, ["presentValue", "minPresValue", "outOfService"])
-    assert mapped == {"presentValue": 21.5, "minPresValue": None}
-    assert map_rpm_result({"presentValue": 1}, ["presentValue", "units"]) == {"presentValue": 1}
-    assert map_rpm_result("garbage", ["presentValue"]) is None
-
-
 # --- generic write ---------------------------------------------------------------
 
 
@@ -170,7 +164,7 @@ async def test_set_point_out_of_service_writes_boolean_without_priority() -> Non
     assert kwargs == {"priority": None}
     assert updates == {"status_flags": ["out-of-service"], "present_value": 21.5}
     # The read-back covers statusFlags and presentValue only.
-    assert app.rpm_calls[0][1:] == (["analog-input,1", ["statusFlags", "presentValue"]],)
+    assert app.rpm_calls[0][1] == [("analog-input,1", ["statusFlags", "presentValue"])]
 
 
 # --- entity + service --------------------------------------------------------------

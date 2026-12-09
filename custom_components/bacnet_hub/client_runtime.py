@@ -12,7 +12,7 @@ from bacpypes3.apdu import (
     SubscribeCOVPropertyRequest,
     SubscribeCOVRequest,
 )
-from bacpypes3.basetypes import PropertyIdentifier, PropertyReference
+from bacpypes3.basetypes import ObjectType, PropertyIdentifier, PropertyReference
 from bacpypes3.pdu import Address
 from bacpypes3.primitivedata import Boolean, Null, ObjectIdentifier
 from bacpypes3.service.cov import SubscriptionContextManager
@@ -35,9 +35,9 @@ from .const import (
 )
 from .helpers.bacnet import device_instance_from_identifier as _device_instance_from_identifier
 from .protocol.errors import FailureKind, classify
-from .protocol.object_list import POINT_SCAN_LIMIT, read_object_list
-from .protocol.reads import read_properties, read_property, read_property_any_objid
-from .protocol.throttle import RequestClass, request_class
+from .protocol.object_list import read_object_list
+from .protocol.reads import device_reader
+from .protocol.throttle import PeerSilentError, RequestClass, RequestDropped, request_class
 
 HUB_DIAGNOSTIC_FIELDS: list[tuple[str, str]] = [
     ("description", "Description"),
@@ -54,7 +54,6 @@ HUB_DIAGNOSTIC_FIELDS: list[tuple[str, str]] = [
 ]
 HUB_DIAGNOSTIC_SCAN_INTERVAL = timedelta(seconds=60)
 CLIENT_DISCOVERY_TIMEOUT_SECONDS = 3.0
-CLIENT_OBJECTLIST_SCAN_LIMIT = 16
 CLIENT_REDISCOVERY_INTERVAL = timedelta(minutes=15)
 CLIENT_REFRESH_MIN_SECONDS = 55.0
 CLIENT_COV_LEASE_SECONDS = 600
@@ -560,18 +559,6 @@ def _safe_text(value: Any) -> str | None:
     return text or None
 
 
-def _object_identifier_instance(value: Any, object_type: str) -> int | None:
-    if isinstance(value, tuple) and len(value) == 2:
-        obj_type, inst = value
-        if str(obj_type).replace("-", "").lower() == object_type.replace("-", "").lower():
-            return _to_int(inst)
-    text = str(value or "").strip()
-    m = re.search(rf"{object_type}[:\s,]+(\d+)$", text, flags=re.IGNORECASE)
-    if m:
-        return _to_int(m.group(1))
-    return None
-
-
 def _normalize_object_type_key(value: Any) -> str:
     text = str(value or "").strip().lower()
     return re.sub(r"[^a-z0-9]+", "", text)
@@ -580,7 +567,8 @@ def _normalize_object_type_key(value: Any) -> str:
 def _supported_point_type(value: Any) -> tuple[str, str] | None:
     if isinstance(value, tuple) and len(value) == 2:
         return _supported_point_type(value[0])
-    raw = str(value or "").strip()
+    # ObjectType analog-input is 0, so no truth test on value
+    raw = "" if value is None else str(value).strip()
     key = _normalize_object_type_key(raw)
     if key in CLIENT_POINT_SUPPORTED_TYPES:
         return CLIENT_POINT_SUPPORTED_TYPES[key]
@@ -619,47 +607,6 @@ def _object_instance(value: Any) -> int | None:
     if m:
         return _to_int(m.group(1))
     return None
-
-
-def _parse_object_list_item(value: Any) -> tuple[str, int] | None:
-    if isinstance(value, tuple) and len(value) == 2:
-        inst = _to_int(value[1])
-        if inst is not None:
-            return str(value[0]), int(inst)
-
-    object_type = (
-        getattr(value, "objectType", None)
-        or getattr(value, "object_type", None)
-        or getattr(value, "type", None)
-    )
-    object_instance = (
-        getattr(value, "instance", None)
-        or getattr(value, "objectInstance", None)
-        or getattr(value, "object_instance", None)
-        or getattr(value, "instanceNumber", None)
-    )
-    inst = _to_int(object_instance)
-    if object_type is not None and inst is not None:
-        return str(object_type), int(inst)
-
-    text = str(value or "").strip()
-    if not text:
-        return None
-
-    m = re.search(r"([A-Za-z0-9_\- ]+)\s*[:,]\s*(\d+)\s*$", text)
-    if m:
-        return m.group(1), int(m.group(2))
-    m = re.search(r"([A-Za-z0-9_\- ]+)\s+(\d+)\s*$", text)
-    if m:
-        return m.group(1), int(m.group(2))
-    return None
-
-
-def _object_identifier_compact(value: Any, fallback_type: str, fallback_instance: int) -> str:
-    if isinstance(value, tuple) and len(value) == 2:
-        return f"{value[0]},{int(value[1])}"
-    text = str(value or "").strip()
-    return text or f"{fallback_type},{int(fallback_instance)}"
 
 
 def _normalize_bacnet_unit(value: Any) -> str | None:
@@ -1087,15 +1034,32 @@ async def _async_release_point(
         Null(()),
         priority=int(priority),
     )
-    objid = f"{str(object_type)},{int(object_instance)}"
-    with request_class(RequestClass.INTERACTIVE):
-        values = await read_properties(
-            app, address, objid, ["presentValue", "priorityArray", "relinquishDefault"]
-        )
-    # Failed reads come back as None; never clobber the cache with them.
+    return await _async_read_point_updates(
+        app, address, object_type, object_instance, CLIENT_PRIORITY_PROPERTIES_READBACK
+    )
+
+
+# Read back after a write or release of a commandable point, and polled for
+# commandable points without a priorityArray subscription.
+CLIENT_PRIORITY_PROPERTIES_READBACK: tuple[str, ...] = (
+    "presentValue",
+    "priorityArray",
+    "relinquishDefault",
+)
+
+
+def _point_updates(values: dict[str, Any]) -> dict[str, Any]:
+    """Cache updates from read property values (see ReadResult.values).
+
+    Properties that were not read or not answered are left out, so a failed
+    read never clobbers the cache.
+    """
     updates: dict[str, Any] = {}
     if values.get("presentValue") is not None:
         updates["present_value"] = values["presentValue"]
+    status_flags = _status_flags_names(values.get("statusFlags"))
+    if status_flags is not None:
+        updates["status_flags"] = status_flags
     priority_array = _normalize_priority_array(values.get("priorityArray"))
     if priority_array is not None:
         updates["priority_array"] = priority_array
@@ -1105,16 +1069,22 @@ async def _async_release_point(
     return updates
 
 
-def _status_updates_from_values(values: dict[str, Any]) -> dict[str, Any]:
-    """Cache updates for statusFlags and presentValue; failed reads (None)
-    are skipped."""
-    updates: dict[str, Any] = {}
-    status_flags = _status_flags_names(values.get("statusFlags"))
-    if status_flags is not None:
-        updates["status_flags"] = status_flags
-    if values.get("presentValue") is not None:
-        updates["present_value"] = values["presentValue"]
-    return updates
+async def _async_read_point_updates(
+    app: Any,
+    address: str,
+    object_type: str,
+    object_instance: int,
+    properties: tuple[str, ...],
+) -> dict[str, Any]:
+    """Read properties of one point right away (interactive) and return the
+    cache updates."""
+    objid = ObjectIdentifier((str(object_type), int(object_instance)))
+    try:
+        with request_class(RequestClass.INTERACTIVE):
+            result = await device_reader(app, address).read([objid], properties)
+    except (PeerSilentError, RequestDropped):
+        return {}
+    return _point_updates(result.values(objid))
 
 
 async def _async_set_point_out_of_service(
@@ -1137,12 +1107,9 @@ async def _async_set_point_out_of_service(
         "outOfService",
         Boolean(bool(enabled)),
     )
-    objid = f"{str(object_type)},{int(object_instance)}"
-    with request_class(RequestClass.INTERACTIVE):
-        values = await read_properties(
-            app, address, objid, ["statusFlags", "presentValue"]
-        )
-    return _status_updates_from_values(values)
+    return await _async_read_point_updates(
+        app, address, object_type, object_instance, ("statusFlags", "presentValue")
+    )
 
 
 def _hub_cov_registry(app: Any) -> dict[tuple[Any, int, Any], Any] | None:
@@ -1393,15 +1360,12 @@ async def _async_refresh_cov_subscription(context: Any) -> None:
 
 
 class ClientObjectList(NamedTuple):
-    """Supported point objects among the first POINT_SCAN_LIMIT entries of a
-    device's object list, in device order."""
+    """Supported point objects of a device's whole object list, in device
+    order."""
 
     points: list[tuple[str, int]]
-    # True when the device's whole object list was within the scan limit:
-    # only then does an imported point missing from it prove anything.
-    complete: bool
-    # Instance of the first network-port object among the entries read;
-    # spares the device-data refresh its own search.
+    # Instance of the first network-port object in the list; the device-data
+    # refresh reads it.
     network_port: int | None = None
 
 
@@ -1412,33 +1376,18 @@ async def _read_client_object_list(
 ) -> ClientObjectList:
     """Read a device's object list for the point import.
 
-    A failed read is raised: the importer flags imported points that a
-    complete list lacks as missing.
+    A failed read is raised: the importer flags imported points that the
+    list lacks as missing.
     """
-    device_obj = f"device,{int(client_instance)}"
-    raw_list, total = await read_object_list(app, address, device_obj)
-    network_port = next(
-        (
-            inst
-            for inst in (_object_identifier_instance(item, "network-port") for item in raw_list)
-            if inst is not None
-        ),
-        None,
-    )
-    object_list: list[tuple[str, int]] = []
-    for item in raw_list[:POINT_SCAN_LIMIT]:
-        parsed = _parse_object_list_item(item)
-        if parsed is None:
-            continue
-        item_type, inst = parsed
-        type_info = _supported_point_type(item_type)
-        if not type_info or inst is None:
-            continue
-        canonical_type = type_info[1]
-        object_list.append((canonical_type, int(inst)))
-    return ClientObjectList(
-        object_list, complete=total <= POINT_SCAN_LIMIT, network_port=network_port
-    )
+    network_port: int | None = None
+    points: list[tuple[str, int]] = []
+    for object_type, instance in await read_object_list(app, address, int(client_instance)):
+        if network_port is None and object_type == ObjectType.networkPort:
+            network_port = int(instance)
+        type_info = _supported_point_type(object_type)
+        if type_info:
+            points.append((type_info[1], int(instance)))
+    return ClientObjectList(points, network_port=network_port)
 
 
 async def _discover_remote_clients(server: Any) -> list[tuple[int, str]]:
@@ -1523,6 +1472,31 @@ async def _resolve_client_address(
     return address_text
 
 
+# Device and network-port properties read for a device's diagnostic data.
+CLIENT_DEVICE_PROPERTIES: tuple[str, ...] = (
+    "objectName",
+    "objectIdentifier",
+    "description",
+    "modelName",
+    "vendorName",
+    "vendorIdentifier",
+    "firmwareRevision",
+    "applicationSoftwareVersion",
+    "serialNumber",
+    "systemStatus",
+    # Changes when objects are added or removed (ASHRAE 135 clause 12.11.35);
+    # an unchanged value spares the import a rescan of the object list.
+    "databaseRevision",
+)
+CLIENT_NETWORK_PORT_PROPERTIES: tuple[str, ...] = (
+    "objectIdentifier",
+    "ipAddress",
+    "ipSubnetMask",
+    "bacnetIPUDPPort",
+    "macAddress",
+)
+
+
 async def _read_client_runtime(
     app: Any,
     client_instance: int,
@@ -1531,89 +1505,62 @@ async def _read_client_runtime(
 ) -> dict[str, Any]:
     instance = int(client_instance)
     address = str(client_address)
+    # The instance comes from the object list (see _read_client_object_list);
+    # 1 until the first import has read it.
     network_port_instance = max(1, int(network_port_instance_hint or 1))
-    device_obj = f"device,{instance}"
+    device_id = ObjectIdentifier(("device", instance))
+    network_id = ObjectIdentifier(("network-port", network_port_instance))
+    reader = device_reader(app, address)
 
-    async def read_device(prop: str) -> Any:
+    async def _read(objid: ObjectIdentifier, properties: tuple[str, ...]) -> dict[str, Any]:
         try:
-            return await read_property(app, address, device_obj, prop)
-        except (ErrorRejectAbortNack, Exception):
-            return None
+            return (await reader.read([objid], properties)).values(objid)
+        except (PeerSilentError, RequestDropped):
+            return {}
 
-    async def read_network(prop: str, inst: int) -> Any:
-        try:
-            return await read_property_any_objid(
-                app,
-                address,
-                [f"network-port,{inst}", f"networkPort,{inst}"],
-                prop,
-            )
-        except (ErrorRejectAbortNack, Exception):
-            return None
+    device = await _read(device_id, CLIENT_DEVICE_PROPERTIES)
+    object_name = _safe_text(device.get("objectName"))
+    if object_name is None and _object_identifier_text(device.get("objectIdentifier")) is None:
+        return {
+            "online": False,
+            "has_device_object": False,
+            "has_network_object": False,
+            "device": {
+                "client_instance": instance,
+                "client_address": address,
+                "object_identifier": str(instance),
+            },
+            "network": {
+                "client_instance": instance,
+                "client_address": address,
+            },
+            "network_port_instance": network_port_instance,
+            "name": f"BACnet Client {instance}",
+        }
 
-    probe_object_name = _safe_text(await read_device("objectName"))
-    if probe_object_name is None:
-        probe_object_identifier = _object_identifier_text(await read_device("objectIdentifier"))
-        if probe_object_identifier is None:
-            return {
-                "online": False,
-                "has_device_object": False,
-                "has_network_object": False,
-                "device": {
-                    "client_instance": instance,
-                    "client_address": address,
-                    "object_identifier": str(instance),
-                },
-                "network": {
-                    "client_instance": instance,
-                    "client_address": address,
-                },
-                "network_port_instance": network_port_instance,
-                "name": f"BACnet Client {instance}",
-            }
-
-    object_name = probe_object_name or _safe_text(await read_device("objectName"))
-    description = _safe_text(await read_device("description"))
-    model_name = _safe_text(await read_device("modelName"))
-    vendor_name = _safe_text(await read_device("vendorName"))
-    vendor_identifier = _to_int(await read_device("vendorIdentifier"))
-    firmware_revision = _safe_text(await read_device("firmwareRevision"))
-    hardware_revision = _safe_text(await read_device("hardwareRevision"))
-    application_software_version = _safe_text(await read_device("applicationSoftwareVersion"))
-    serial_number = _safe_text(await read_device("serialNumber"))
+    description = _safe_text(device.get("description"))
+    model_name = _safe_text(device.get("modelName"))
+    vendor_name = _safe_text(device.get("vendorName"))
+    vendor_identifier = _to_int(device.get("vendorIdentifier"))
+    firmware_revision = _safe_text(device.get("firmwareRevision"))
+    # bacpypes3 0.1.1 knows no hardwareRevision property
+    hardware_revision = None
+    application_software_version = _safe_text(device.get("applicationSoftwareVersion"))
+    serial_number = _safe_text(device.get("serialNumber"))
     object_identifier = _object_identifier_instance_text(
-        await read_device("objectIdentifier"),
+        device.get("objectIdentifier"),
         fallback=instance,
     )
-    raw_system_status = await read_device("systemStatus")
-    _, system_status = _normalize_system_status(raw_system_status)
+    database_revision = _to_int(device.get("databaseRevision"))
+    _, system_status = _normalize_system_status(device.get("systemStatus"))
 
-    net_object_identifier = await read_network("objectIdentifier", network_port_instance)
-    if net_object_identifier is None and network_port_instance == 1:
-        try:
-            list_len = _to_int(
-                await read_property(
-                    app, address, device_obj, "objectList", array_index=0
-                )
-            )
-            if list_len and list_len > 0:
-                for idx in range(1, min(list_len, CLIENT_OBJECTLIST_SCAN_LIMIT) + 1):
-                    oid = await read_property(
-                        app, address, device_obj, "objectList", array_index=idx
-                    )
-                    inst = _object_identifier_instance(oid, "network-port")
-                    if inst is not None:
-                        network_port_instance = int(inst)
-                        break
-        except (ErrorRejectAbortNack, Exception):
-            pass
-        net_object_identifier = await read_network("objectIdentifier", network_port_instance)
-    has_network_object = net_object_identifier is not None
+    network = await _read(network_id, CLIENT_NETWORK_PORT_PROPERTIES)
+    has_network_object = network.get("objectIdentifier") is not None
 
-    ip_address_raw = await read_network("ipAddress", network_port_instance)
-    ip_subnet_mask_raw = await read_network("ipSubnetMask", network_port_instance)
-    udp_port = _to_int(await read_network("bacnetIPUDPPort", network_port_instance))
-    mac_raw = _mac_hex(await read_network("macAddress", network_port_instance))
+    ip_address_raw = network.get("ipAddress")
+    ip_subnet_mask_raw = network.get("ipSubnetMask")
+    udp_port = _to_int(network.get("bacnetIPUDPPort"))
+    mac_raw = _mac_hex(network.get("macAddress"))
 
     ip_address = _to_ipv4_text(ip_address_raw) or _safe_text(ip_address_raw)
     ip_subnet_mask = _to_ipv4_text(ip_subnet_mask_raw) or _safe_text(ip_subnet_mask_raw)
@@ -1661,39 +1608,93 @@ async def _read_client_runtime(
         "device": device_data,
         "network": network_data,
         "network_port_instance": network_port_instance,
+        "database_revision": database_revision,
         "name": client_display_name(instance, object_name),
     }
 
 
-async def _read_client_point_payload(
+_POINT_COMMON_PROPERTIES = ("objectName", "description", "presentValue", "statusFlags")
+_POINT_ANALOG_PROPERTIES = ("units", "minPresValue", "maxPresValue", "resolution")
+_POINT_BINARY_PROPERTIES = ("activeText", "inactiveText")
+_POINT_COMMAND_PROPERTIES = ("priorityArray", "relinquishDefault")
+# Properties read at import, per point type: those the standard defines for
+# the type. priorityArray is optional for values and outputs; a device
+# without it answers with an error, which makes the point non-commandable.
+CLIENT_POINT_PROPERTIES: dict[str, tuple[str, ...]] = {
+    "ai": _POINT_COMMON_PROPERTIES + _POINT_ANALOG_PROPERTIES,
+    "ao": _POINT_COMMON_PROPERTIES + _POINT_ANALOG_PROPERTIES + _POINT_COMMAND_PROPERTIES,
+    "av": _POINT_COMMON_PROPERTIES + _POINT_ANALOG_PROPERTIES + _POINT_COMMAND_PROPERTIES,
+    "bi": _POINT_COMMON_PROPERTIES + _POINT_BINARY_PROPERTIES,
+    "bo": _POINT_COMMON_PROPERTIES + _POINT_BINARY_PROPERTIES + _POINT_COMMAND_PROPERTIES,
+    "bv": _POINT_COMMON_PROPERTIES + _POINT_BINARY_PROPERTIES + _POINT_COMMAND_PROPERTIES,
+    "mv": _POINT_COMMON_PROPERTIES + ("stateText", "numberOfStates") + _POINT_COMMAND_PROPERTIES,
+    "csv": _POINT_COMMON_PROPERTIES + _POINT_COMMAND_PROPERTIES,
+}
+
+
+# Objects per read of the import: a device that stops answering costs at
+# most one batch, and the event loop gets a turn after each.
+IMPORT_READ_BATCH = 200
+
+
+class PartialPointRead(Exception):
+    """The device stopped answering during the point read; ``payloads``
+    holds the points read before."""
+
+    def __init__(self, payloads: dict[str, dict[str, Any]]) -> None:
+        super().__init__("point read stopped")
+        self.payloads = payloads
+
+
+async def _read_client_point_payloads(
     app: Any,
     address: str,
     client_instance: int,
-    object_type: str,
+    objects: list[tuple[str, int]],
+) -> dict[str, dict[str, Any]]:
+    """Read the import properties of point objects, many per request.
+
+    Returns the payloads by point key; an object without a single answered
+    property is left out (retried by the next import). Raises
+    PartialPointRead when the device stops answering.
+    """
+    reader = device_reader(app, address)
+    groups: dict[str, list[tuple[str, int]]] = {}
+    for object_type, object_instance in objects:
+        supported = _supported_point_type(object_type)
+        if supported:
+            groups.setdefault(supported[0], []).append((supported[1], int(object_instance)))
+    payloads: dict[str, dict[str, Any]] = {}
+    for type_slug, members in groups.items():
+        for start in range(0, len(members), IMPORT_READ_BATCH):
+            batch = members[start : start + IMPORT_READ_BATCH]
+            try:
+                result = await reader.read(
+                    [ObjectIdentifier(member) for member in batch],
+                    CLIENT_POINT_PROPERTIES[type_slug],
+                )
+            except (PeerSilentError, RequestDropped) as err:
+                raise PartialPointRead(payloads) from err
+            for canonical_type, object_instance in batch:
+                values = result.values(ObjectIdentifier((canonical_type, object_instance)))
+                if not values:
+                    continue
+                payload = _point_payload(
+                    client_instance, address, type_slug, canonical_type, object_instance, values
+                )
+                payloads[payload["point_key"]] = payload
+            await asyncio.sleep(0)
+    return payloads
+
+
+def _point_payload(
+    client_instance: int,
+    address: str,
+    type_slug: str,
+    canonical_type: str,
     object_instance: int,
+    values: dict[str, Any],
 ) -> dict[str, Any]:
-    supported = _supported_point_type(object_type)
-    if not supported:
-        return {}
-    type_slug, canonical_type = supported
-    objid = f"{canonical_type},{int(object_instance)}"
-    props = [
-        "objectIdentifier",
-        "objectName",
-        "description",
-        "presentValue",
-        "units",
-        "statusFlags",
-        "stateText",
-        "numberOfStates",
-        "activeText",
-        "inactiveText",
-        "priorityArray",
-        "relinquishDefault",
-    ]
-    if type_slug in {"ai", "ao", "av"}:
-        props.extend(["minPresValue", "maxPresValue", "resolution"])
-    values = await read_properties(app, address, objid, props)
     state_text_value = values.get("stateText")
     state_text: list[str] | None = None
     if isinstance(state_text_value, (list, tuple)):
@@ -1703,12 +1704,7 @@ async def _read_client_point_payload(
             state_text = [str(item) for item in list(state_text_value)]
         except Exception:
             state_text = None
-    object_identifier_raw = values.get("objectIdentifier")
-    object_identifier = _object_identifier_compact(
-        object_identifier_raw,
-        canonical_type,
-        int(object_instance),
-    )
+    object_identifier = f"{canonical_type},{int(object_instance)}"
     point_key = f"{type_slug}_{int(object_instance)}"
     priority_array = _normalize_priority_array(values.get("priorityArray"))
     has_priority_array = priority_array is not None
