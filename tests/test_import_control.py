@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from bacpypes3.pdu import Address
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 
@@ -16,8 +17,10 @@ import custom_components.bacnet_hub.sensor as sensor_module
 from custom_components.bacnet_hub.client_runtime import (
     ClientObjectList,
     _client_cache_set,
+    _client_cov_unsupported,
     _client_points_get,
 )
+from custom_components.bacnet_hub.client_updates import KEY_CLIENT_UPDATES
 from custom_components.bacnet_hub.const import DOMAIN, client_iam_signal
 from custom_components.bacnet_hub.protocol.throttle import PeerSilentError
 from custom_components.bacnet_hub.server import CLIENT_IAM_CACHE_KEY
@@ -310,3 +313,37 @@ async def test_network_port_named_by_the_object_list_is_read_at_once(setup) -> N
 
     await _i_am(setup)
     assert setup.refreshes == [5, 5, 5]
+
+
+async def test_new_firmware_or_return_forgets_the_learned_capabilities(setup) -> None:
+    """COV refusals, declined property subscriptions and the reader's
+    findings are asked again after a firmware change or an outage."""
+    resets: list[str] = []
+    reader = SimpleNamespace(
+        reset=lambda: resets.append("reader"), reset_quarantine=lambda: None
+    )
+    setup.hass.data[DOMAIN]["servers"][ENTRY_ID].app = SimpleNamespace(
+        device_readers={Address(ADDRESS): reader}
+    )
+    setup.hass.data[DOMAIN][KEY_CLIENT_UPDATES] = {
+        ENTRY_ID: {"client_5": SimpleNamespace(reset_cov=lambda: resets.append("cov"))}
+    }
+    unsupported = _client_cov_unsupported(setup.hass, ENTRY_ID, "client_5")
+    setup.device_data = {"online": True, "firmware_revision": "1.0"}
+    await setup.start()
+
+    await _i_am(setup)  # first import
+    await _i_am(setup)  # same firmware
+    unsupported.add("binary-output:priorityArray")
+    assert resets == []
+
+    setup.device_data = {"online": True, "firmware_revision": "1.1"}
+    await _i_am(setup)
+    assert resets == ["reader", "cov"]
+    assert not unsupported
+
+    setup.device_data = {"online": False}
+    await _i_am(setup)
+    setup.device_data = {"online": True}
+    await _i_am(setup)
+    assert resets == ["reader", "cov"] * 2

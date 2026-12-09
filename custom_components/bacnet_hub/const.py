@@ -16,6 +16,9 @@ KEY_CLIENT_COV_UNSUPPORTED = "client_cov_unsupported"
 # Point-cache flag: the device no longer lists the object (set by the import
 # and by an unknown-object answer; cleared when the object is listed again).
 POINT_MISSING_KEY = "_object_missing"
+# Point-cache flag and reason: the point's entity is unavailable.
+POINT_UNAVAILABLE_KEY = "_cov_unavailable"
+POINT_UNAVAILABLE_REASON_KEY = "_cov_unavailable_reason"
 DEFAULT_BACNET_OBJECT_NAME = "HA-BACnet-Hub"
 DEFAULT_BACNET_DEVICE_DESCRIPTION = "BACnet Hub - Home Assistant Custom Integration"
 

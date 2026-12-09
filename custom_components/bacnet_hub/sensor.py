@@ -22,6 +22,7 @@ from .const import (
     published_observer_platform,
 )
 from .client_point_entities import BacnetClientPointSensor
+from .client_updates import entry_client_updates
 from .helpers.tasks import create_logged_task
 from .protocol.reads import device_reader
 from .protocol.throttle import PeerSilentError
@@ -38,6 +39,7 @@ from .client_runtime import (
     NETWORK_DIAGNOSTIC_KEYS,
     _client_cache_get,
     _client_cov_signal,
+    _client_cov_unsupported,
     _client_id,
     _client_points_get,
     _client_points_set,
@@ -59,6 +61,9 @@ from .client_runtime import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+# Device data that changes with a firmware update.
+_FIRMWARE_KEYS = ("firmware_revision", "application_software_version")
 CLIENT_IAM_CACHE_KEY = "client_iam_cache"
 CLIENT_SCAN_MAX_PARALLEL = 4
 # A point import that failed transiently is retried for that device after
@@ -438,6 +443,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
             client_iam_running.discard(instance)
             client_iam_pending.pop(instance, None)
 
+    def _reset_client_capabilities(client_id: str, address: str) -> None:
+        """A device back online or with new firmware may answer COV and
+        ReadPropertyMultiple differently: forget what it answered before."""
+        _LOGGER.debug("Forgetting the learned capabilities of %s", client_id)
+        _client_cov_unsupported(hass, entry.entry_id, client_id).clear()
+        live_server = hass.data.get(DOMAIN, {}).get("servers", {}).get(entry.entry_id)
+        app = getattr(live_server, "app", None) if live_server is not None else None
+        if app is not None:
+            device_reader(app, address).reset()
+        updates = entry_client_updates(hass, entry.entry_id).get(client_id)
+        if updates is not None:
+            updates.reset_cov()
+
     async def _process_client_iam_once(instance: int, address: str) -> None:
         new_entities: list[SensorEntity] = []
         if instance not in known_client_instances:
@@ -455,6 +473,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
             bool(dict(raw_point or {}).get("_cov_unavailable", False))
             for raw_point in point_cache_before.values()
         )
+        firmware_before = tuple(cache_before.get(key) for key in _FIRMWARE_KEYS)
         await _refresh_client_cache(
             hass=hass,
             entry_id=entry.entry_id,
@@ -468,6 +487,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
         _, latest_address = client_targets.get(client_id, (instance, address))
         cache = _client_cache_get(hass, entry.entry_id, client_id)
         is_online = bool(cache.get("online", False))
+        if had_existing_points and is_online and (
+            not was_online or firmware_before != tuple(cache.get(key) for key in _FIRMWARE_KEYS)
+        ):
+            _reset_client_capabilities(client_id, latest_address)
         should_force_point_refresh = (
             (had_existing_points and not was_online and is_online)
             or had_cov_unavailable_points

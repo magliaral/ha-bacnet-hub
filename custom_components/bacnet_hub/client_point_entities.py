@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
+import random
 import time
 from typing import Any, Callable
 
@@ -17,19 +19,27 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers.dispatcher import async_dispatcher_connect, async_dispatcher_send
 from homeassistant.helpers.entity import DeviceInfo, EntityCategory
-from homeassistant.helpers.event import async_call_later, async_track_time_interval
+from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.typing import StateType
 
-from .const import DOMAIN, KEY_CLIENT_POINT_ENTITIES, POINT_MISSING_KEY
+from .client_updates import COV_REFUSALS, ClientPointUpdates, client_updates, entry_client_updates
+from .const import (
+    DOMAIN,
+    KEY_CLIENT_POINT_ENTITIES,
+    POINT_MISSING_KEY,
+    POINT_UNAVAILABLE_KEY,
+    POINT_UNAVAILABLE_REASON_KEY,
+)
 from .helpers.tasks import create_logged_task
 from .protocol.errors import FailureKind, classify
+from .protocol.poller import CONTROL_POLL_SECONDS, POLL_SECONDS, Stream
 from .protocol.reads import device_reader, property_name
 from .protocol.throttle import PeerSilentError, RequestClass, request_class
 from .client_runtime import (
     CLIENT_COV_IAM_REFRESH_MIN_SECONDS,
+    CLIENT_COV_LEASE_JITTER_SECONDS,
     CLIENT_COV_LEASE_SECONDS,
     CLIENT_COV_RENEW_FACTOR,
-    CLIENT_PRIORITY_POLL_INTERVAL,
     CLIENT_WRITE_READBACK_DELAY_SECONDS,
     _client_cov_signal,
     _client_cov_unsupported,
@@ -73,6 +83,13 @@ from .client_runtime import (
 
 _LOGGER = logging.getLogger(__name__)
 
+# Poll streams a COV notification of the property supersedes.
+_COV_POLLED_STREAMS: dict[str, tuple[Stream, ...]] = {
+    "presentValue": (Stream.VALUE,),
+    "statusFlags": (Stream.VALUE,),
+    "priorityArray": (Stream.PRIORITY,),
+}
+
 
 def _point_is_on(point: dict[str, Any]) -> bool | None:
     value = point.get("present_value")
@@ -89,6 +106,17 @@ def _point_is_on(point: dict[str, Any]) -> bool | None:
         return None
 
 
+def _point_object_identifier(point: dict[str, Any]) -> ObjectIdentifier | None:
+    object_type = _safe_text(point.get("object_type"))
+    object_instance = _to_int(point.get("object_instance"))
+    if not object_type or object_instance is None:
+        return None
+    try:
+        return ObjectIdentifier((object_type, object_instance))
+    except (TypeError, ValueError):
+        return None
+
+
 class BacnetClientPointBase:
     """Lean point entity base: identity, naming, availability, write transport.
 
@@ -101,8 +129,8 @@ class BacnetClientPointBase:
     # Imported points are usable right away; enabling each one by hand per
     # device was the main setup chore. Points a user disabled stay disabled.
     _attr_entity_registry_enabled_default = True
-    _POINT_UNAVAILABLE_KEY = "_cov_unavailable"
-    _POINT_UNAVAILABLE_REASON_KEY = "_cov_unavailable_reason"
+    _POINT_UNAVAILABLE_KEY = POINT_UNAVAILABLE_KEY
+    _POINT_UNAVAILABLE_REASON_KEY = POINT_UNAVAILABLE_REASON_KEY
     _POINT_MISSING_KEY = POINT_MISSING_KEY
 
     def __init__(
@@ -289,6 +317,7 @@ class BacnetClientPointBase:
         if not point:
             return
         point.update(updates)
+        self._touch_poll()
         _client_points_set(
             self.hass,
             self._entry_id,
@@ -296,6 +325,12 @@ class BacnetClientPointBase:
             {self._point_key: point},
         )
         self._notify_point()
+
+    def _touch_poll(self, streams: tuple[Stream, ...] = tuple(Stream)) -> None:
+        """The point has newer data than a poll cycle in flight may bring."""
+        updates = entry_client_updates(self.hass, self._entry_id).get(self._client_id)
+        if updates is not None:
+            updates.touch(self._point_key, streams)
 
     def _notify_point(self) -> None:
         async_dispatcher_send(
@@ -395,7 +430,9 @@ class BacnetClientPointEntityBase(BacnetClientPointBase):
         # monotonic time of the last accepted subscribe or renewal
         self._cov_last_renewed_ts: float = 0.0
         self._cov_rescan_not_before_ts: float = 0.0
-        self._priority_poll_unsub: Callable[[], None] | None = None
+        self._cov_lifetime: int = CLIENT_COV_LEASE_SECONDS
+        self._updates: ClientPointUpdates | None = None
+        self._removed = False
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
@@ -410,29 +447,34 @@ class BacnetClientPointEntityBase(BacnetClientPointBase):
             cov_signal,
             self._handle_cov_reregister,
         )
-        # Object-wide COV carries no priorityArray. It is subscribed per
-        # property; the poll stays as fallback for devices that decline
-        # SubscribeCOVProperty (see _handle_priority_poll).
-        if _point_has_priority_array(self._get_point()):
-            self._priority_poll_unsub = async_track_time_interval(
-                self.hass,
-                self._handle_priority_poll,
-                CLIENT_PRIORITY_POLL_INTERVAL,
-            )
+        # Polled by the device's central poller while the entity is in Home
+        # Assistant; disabled entities are never added, so never polled.
+        self._updates = client_updates(
+            self.hass, self._entry_id, self._client_id, self._client_instance
+        )
+        self._updates.register(
+            self._point_key,
+            _safe_text(self._get_point().get("object_type")) or "",
+            self._async_reregister_cov,
+        )
+        self._sync_poll()
         # Subscribe in the background: a network round trip per entity must
         # not delay platform setup (and thereby the HA bootstrap).
         self._start_cov_reregister_task()
         self._handle_points_update()
 
     async def async_will_remove_from_hass(self) -> None:
+        # A subscription waiting for the lock (probe, re-register) must not
+        # outlive the entity.
+        self._removed = True
         await super().async_will_remove_from_hass()
         entities = self.hass.data.get(DOMAIN, {}).get(KEY_CLIENT_POINT_ENTITIES, {})
         # Only drop our own registration; a reload may already have replaced it.
         if entities.get(self.entity_id) is self:
             entities.pop(self.entity_id, None)
-        if self._priority_poll_unsub is not None:
-            self._priority_poll_unsub()
-            self._priority_poll_unsub = None
+        if self._updates is not None:
+            self._updates.unregister(self._point_key)
+            self._updates = None
         if self._unsub_cov_dispatcher is not None:
             self._unsub_cov_dispatcher()
             self._unsub_cov_dispatcher = None
@@ -480,17 +522,42 @@ class BacnetClientPointEntityBase(BacnetClientPointBase):
         return set(CLIENT_COV_PROPERTY_SUBSCRIPTIONS_COMMANDABLE) <= self._cov_property_active
 
     @callback
-    def _handle_priority_poll(self, _now: Any) -> None:
-        if self._cov_covers_priority_properties():
+    def _handle_points_update(self) -> None:
+        super()._handle_points_update()
+        # The import may have flagged the point missing or listed it again.
+        self._sync_poll()
+
+    def _sync_poll(self) -> None:
+        """Hand the point's poll streams to the device's poller.
+
+        presentValue/statusFlags: every POLL_SECONDS when the device declined
+        the COV subscription, otherwise the control poll next to it.
+        priorityArray/relinquishDefault of a commandable point: polled unless
+        a priorityArray subscription covers them, since object-wide COV does
+        not carry them. A point the device no longer lists is not polled.
+        """
+        if self._updates is None:
             return
-        self._schedule_priority_array_refresh(RequestClass.POLL)
+        point = self._get_point()
+        objid = _point_object_identifier(point)
+        intervals: dict[Stream, float] = {}
+        if objid is not None and not point.get(self._POINT_MISSING_KEY):
+            intervals[Stream.VALUE] = (
+                POLL_SECONDS
+                if self._updates.in_poll_mode(self._point_key)
+                else CONTROL_POLL_SECONDS
+            )
+            if _point_has_priority_array(point) and not self._cov_covers_priority_properties():
+                intervals[Stream.PRIORITY] = POLL_SECONDS
+        self._updates.poll(self._point_key, objid, intervals)
 
     def _schedule_priority_array_refresh(self, cls: RequestClass) -> None:
         """Schedule a delayed re-read of presentValue/priorityArray/relinquishDefault.
 
-        Triggered by the periodic poll, by COV presentValue changes and after
-        a release. BACnet sends no COV for the priority properties, and the
-        read-back's delay doubles as a debounce for bursts.
+        Triggered by COV presentValue changes and after a release; it does
+        not wait for the poll cycle. BACnet sends no COV for the priority
+        properties, and the read-back's delay doubles as a debounce for
+        bursts.
         """
         point = self._get_point()
         if not _point_has_priority_array(point):
@@ -569,8 +636,11 @@ class BacnetClientPointEntityBase(BacnetClientPointBase):
         A device that just announced itself may have rebooted and dropped
         every subscription while the hub still holds a live context. Renew
         in place instead of doing nothing; a renewal the device does not
-        answer falls back to the full re-subscribe.
+        answer falls back to the full re-subscribe. A polled point waits for
+        the device's probe (see client_updates).
         """
+        if self._updates is not None and self._updates.in_poll_mode(self._point_key):
+            return
         if self._cov_registered and self._cov_context is not None:
             if time.monotonic() - self._cov_last_renewed_ts < CLIENT_COV_IAM_REFRESH_MIN_SECONDS:
                 return
@@ -676,6 +746,12 @@ class BacnetClientPointEntityBase(BacnetClientPointBase):
         )
 
     async def _async_register_cov(self) -> None:
+        try:
+            await self._async_subscribe_cov()
+        finally:
+            self._sync_poll()
+
+    async def _async_subscribe_cov(self) -> None:
         point = self._get_point()
         object_identifier = _safe_text(point.get("object_identifier"))
         address = _safe_text(point.get("client_address"))
@@ -689,6 +765,8 @@ class BacnetClientPointEntityBase(BacnetClientPointBase):
             # again clears the flag.
             self._cov_registered = False
             self._set_client_points_unavailable(True, reason="object_missing")
+            if self._updates is not None:
+                self._updates.cov_result(self._point_key, FailureKind.MISSING)
             return
         now = time.monotonic()
         target = (str(address), str(object_identifier))
@@ -718,17 +796,53 @@ class BacnetClientPointEntityBase(BacnetClientPointBase):
 
         process_id = _cov_process_identifier(getattr(server, "instance", None))
         async with self._cov_lock:
+            if self._removed:
+                return
             await self._async_stop_cov_runtime()
 
-            opened_context, last_err = await _open_cov_subscription_context(
-                app,
-                address=address,
-                object_identifier=object_identifier,
-                process_id=process_id,
-                lifetime=CLIENT_COV_LEASE_SECONDS,
+            # Spread the renewals of points subscribed together.
+            self._cov_lifetime = CLIENT_COV_LEASE_SECONDS + random.randrange(
+                CLIENT_COV_LEASE_JITTER_SECONDS
             )
+            updates = self._updates
+            async with (
+                updates.subscribe_slot(self._point_key)
+                if updates is not None
+                else contextlib.nullcontext()
+            ) as assumed:
+                if self._removed:
+                    return
+                if assumed is not None:
+                    # The device's last answers decline it already.
+                    opened_context, last_err = None, None
+                else:
+                    opened_context, last_err = await _open_cov_subscription_context(
+                        app,
+                        address=address,
+                        object_identifier=object_identifier,
+                        process_id=process_id,
+                        lifetime=self._cov_lifetime,
+                    )
             self._cov_context = opened_context
             self._cov_registered = False
+            kind = assumed if last_err is None else classify(last_err)
+            if updates is not None and (kind is not None or opened_context is not None):
+                updates.cov_result(self._point_key, kind)
+            if kind in COV_REFUSALS:
+                # Polled from now on (see _sync_poll) and available while it
+                # answers; the device's probe subscribes it again.
+                _LOGGER.debug(
+                    "COV subscription for %s declined (%s); polling it",
+                    object_identifier,
+                    "assumed" if last_err is None else last_err,
+                )
+                self._cov_retry_not_before_ts = 0.0
+                self._cov_retry_delay_seconds = 10.0
+                if last_err is not None:
+                    # The device answered; an assumed refusal says nothing
+                    # about it, the polls decide.
+                    self._set_client_points_unavailable(False)
+                return
             if last_err is not None and classify(last_err) is FailureKind.MISSING:
                 _LOGGER.info(
                     "Device %s no longer has %s; marking the point as missing",
@@ -751,6 +865,10 @@ class BacnetClientPointEntityBase(BacnetClientPointBase):
                     address,
                     exc_info=exc_info,
                 )
+                if updates is not None and updates.in_poll_mode(self._point_key):
+                    # Probe not answered: the point stays polled and its
+                    # polls decide whether it is available.
+                    return
                 now_fail = time.monotonic()
                 retry_delay = self._cov_retry_delay_seconds
                 if isinstance(last_err, PeerSilentError):
@@ -848,7 +966,7 @@ class BacnetClientPointEntityBase(BacnetClientPointBase):
         # Renew in place before the lease expires (at CLIENT_COV_RENEW_FACTOR
         # of the lifetime): the same process id and object are re-subscribed,
         # which the device treats as a renewal of the existing entry.
-        delay = max(30.0, float(CLIENT_COV_LEASE_SECONDS) * float(CLIENT_COV_RENEW_FACTOR))
+        delay = max(30.0, float(self._cov_lifetime) * float(CLIENT_COV_RENEW_FACTOR))
 
         @callback
         def _lease_due(_now) -> None:
@@ -951,6 +1069,8 @@ class BacnetClientPointEntityBase(BacnetClientPointBase):
             elif key == "inactiveText":
                 point["inactive_text"] = _safe_text(value)
 
+            if key in _COV_POLLED_STREAMS:
+                self._touch_poll(_COV_POLLED_STREAMS[key])
             _client_points_set(
                 self.hass,
                 self._entry_id,

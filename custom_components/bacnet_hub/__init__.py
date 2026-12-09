@@ -41,6 +41,7 @@ from .const import (
     published_observer_unique_id,
 )
 from .client_runtime import _hub_device_id_set, _point_platform, _point_unique_id
+from .client_updates import KEY_CLIENT_UPDATES
 from .discovery import (
     entity_mapping_candidates,
     entity_exists,
@@ -1442,6 +1443,10 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     data.setdefault("client_point_cache", {}).pop(entry.entry_id, None)
     data[KEY_CLIENT_IAM_CACHE].pop(entry.entry_id, None)
     data.setdefault(KEY_CLIENT_COV_UNSUPPORTED, {}).pop(entry.entry_id, None)
+    # The entities unregistered from their pollers on unload; whatever is
+    # left (failed platform unload) must not keep polling.
+    for updates in data.setdefault(KEY_CLIENT_UPDATES, {}).pop(entry.entry_id, {}).values():
+        updates.stop()
     pending = event_sync_tasks.pop(entry.entry_id, None)
     if pending and not pending.done():
         pending.cancel()

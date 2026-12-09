@@ -57,6 +57,9 @@ CLIENT_DISCOVERY_TIMEOUT_SECONDS = 3.0
 CLIENT_REDISCOVERY_INTERVAL = timedelta(minutes=15)
 CLIENT_REFRESH_MIN_SECONDS = 55.0
 CLIENT_COV_LEASE_SECONDS = 600
+# Random extra lease seconds per subscription, so the renewals of points
+# subscribed together spread out instead of meeting forever.
+CLIENT_COV_LEASE_JITTER_SECONDS = 120
 # Renew the COV subscription in place (same process id and monitored object,
 # ASHRAE 135 clause 13.14) at this fraction of the lease lifetime, so the
 # device never sees the subscription lapse between renewals.
@@ -86,12 +89,6 @@ CLIENT_COV_IAM_REFRESH_MIN_SECONDS = 30.0
 # below the highest active priority slot does not change presentValue and
 # COV stays silent when nothing changed, so the cache must be verified.
 CLIENT_WRITE_READBACK_DELAY_SECONDS = 1.0
-
-# Poll interval for priorityArray/relinquishDefault on commandable points
-# whose device declines SubscribeCOVProperty for priorityArray: object-wide
-# COV does not carry it, so external writes that leave presentValue
-# unchanged are only visible through polling.
-CLIENT_PRIORITY_POLL_INTERVAL = timedelta(seconds=30)
 
 CLIENT_DIAGNOSTIC_FIELDS: list[tuple[str, str]] = list(HUB_DIAGNOSTIC_FIELDS)
 NETWORK_DIAGNOSTIC_KEYS = {"ip_address", "ip_subnet_mask", "mac_address_raw"}

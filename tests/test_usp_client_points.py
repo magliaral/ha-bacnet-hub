@@ -1,6 +1,6 @@
 """Regression suite for imported points: commandable points subscribe their
-priority array, the poll covers devices that decline it, and Home Assistant
-commands write presentValue at the configured priority."""
+priority array, the device's poller covers devices that decline it, and Home
+Assistant commands write presentValue at the configured priority."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import pytest
 from bacpypes3.apdu import AbortPDU, AbortReason, Error, RejectPDU, RejectReason
 
 import custom_components.bacnet_hub.client_point_entities as entities_module
+import custom_components.bacnet_hub.client_updates as updates_module
 from custom_components.bacnet_hub.client_point_entities import (
     BacnetClientPointNumber,
     BacnetClientPointSensor,
@@ -20,7 +21,9 @@ from custom_components.bacnet_hub.client_runtime import (
     _client_cov_unsupported,
     _cov_unsupported_key,
 )
-from custom_components.bacnet_hub.const import DOMAIN
+from custom_components.bacnet_hub.client_updates import client_updates
+from custom_components.bacnet_hub.const import DOMAIN, POINT_MISSING_KEY
+from custom_components.bacnet_hub.protocol.poller import CONTROL_POLL_SECONDS, POLL_SECONDS, Stream
 from custom_components.bacnet_hub.protocol.throttle import PeerSilentError
 
 ADDRESS = "192.168.1.10"
@@ -84,7 +87,18 @@ def runtime(monkeypatch) -> SimpleNamespace:
     monkeypatch.setattr(entities_module, "async_dispatcher_send", lambda *a, **k: None)
     monkeypatch.setattr(entities_module, "async_call_later", lambda *a, **k: lambda: None)
     monkeypatch.setattr(entities_module, "_entry_write_priority", lambda hass, entry_id: 10)
+    monkeypatch.setattr(updates_module, "async_call_later", lambda *a, **k: lambda: None)
     return recorded
+
+
+def _polled(entity: Any) -> Any:
+    """Register the entity with its device's poller, as when it is added."""
+    entity._updates = client_updates(entity.hass, "entry1", "client_5", 5)
+    entity._updates.register(
+        entity._point_key, entity._get_point()["object_type"], entity._async_reregister_cov
+    )
+    entity._sync_poll()
+    return entity._updates
 
 
 async def test_commandable_point_subscribes_its_priority_array(runtime) -> None:
@@ -110,13 +124,13 @@ async def test_priority_poll_covers_a_declined_priority_array_subscription(runti
         service_choice=28, errorClass="property", errorCode="notCovProperty"
     )
     entity = BacnetClientPointSwitch(_hass(FakeApp(), BO_POINT), "entry1", "client_5", 5, "bo_2")
-    await entity._async_register_cov()
-    tasks_before = runtime.tasks
+    updates = _polled(entity)
 
-    entity._handle_priority_poll(None)
+    await entity._async_register_cov()
 
     assert not entity._cov_covers_priority_properties()
-    assert runtime.tasks == tasks_before + 1  # the priorityArray re-read
+    assert updates.poll_interval("bo_2", Stream.PRIORITY) == POLL_SECONDS
+    assert updates.poll_interval("bo_2", Stream.VALUE) == CONTROL_POLL_SECONDS
 
 
 @pytest.mark.parametrize(
@@ -145,14 +159,37 @@ async def test_only_a_refusal_marks_the_property_subscription_unsupported(
     assert (_cov_unsupported_key("binary-output,2", "priorityArray") in unsupported) is remembered
 
 
-async def test_priority_poll_is_skipped_while_cov_covers_the_priority_array(runtime) -> None:
+async def test_priority_poll_stops_while_cov_covers_the_priority_array(runtime) -> None:
     entity = BacnetClientPointSwitch(_hass(FakeApp(), BO_POINT), "entry1", "client_5", 5, "bo_2")
+    updates = _polled(entity)
+    assert updates.poll_interval("bo_2", Stream.PRIORITY) == POLL_SECONDS
+
     await entity._async_register_cov()
-    tasks_before = runtime.tasks
 
-    entity._handle_priority_poll(None)
+    assert updates.poll_interval("bo_2", Stream.PRIORITY) is None
+    assert updates.poll_interval("bo_2", Stream.VALUE) == CONTROL_POLL_SECONDS
 
-    assert runtime.tasks == tasks_before
+
+async def test_a_point_without_priority_array_gets_only_the_control_poll(runtime) -> None:
+    entity = BacnetClientPointSensor(_hass(FakeApp(), AI_POINT), "entry1", "client_5", 5, "ai_1")
+    updates = _polled(entity)
+
+    await entity._async_register_cov()
+
+    assert updates.poll_interval("ai_1", Stream.PRIORITY) is None
+    assert updates.poll_interval("ai_1", Stream.VALUE) == CONTROL_POLL_SECONDS
+
+
+async def test_a_point_the_device_no_longer_lists_is_not_polled(runtime) -> None:
+    entity = BacnetClientPointSwitch(
+        _hass(FakeApp(), {**BO_POINT, POINT_MISSING_KEY: True}), "entry1", "client_5", 5, "bo_2"
+    )
+    updates = _polled(entity)
+
+    await entity._async_register_cov()
+
+    assert updates.poll_interval("bo_2", Stream.VALUE) is None
+    assert updates.poll_interval("bo_2", Stream.PRIORITY) is None
 
 
 @pytest.mark.parametrize(("command", "written"), [("async_turn_on", 1), ("async_turn_off", 0)])
