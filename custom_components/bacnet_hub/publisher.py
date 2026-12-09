@@ -159,7 +159,6 @@ async def apply_from_ha(obj: Any, value: Any, mapping: Optional[Dict[str, Any]] 
     except Exception:
         pass
 
-    object.__setattr__(obj, "_ha_guard", True)
     try:
         if isinstance(obj, MultiStateValueObject) or object_type == "multiStateValue":
             obj.presentValue = int(desired)
@@ -169,8 +168,6 @@ async def apply_from_ha(obj: Any, value: Any, mapping: Optional[Dict[str, Any]] 
     except Exception as err:
         _LOGGER.error("HA->BACnet assignment failed %r: %s", oid, err, exc_info=True)
         raise
-    finally:
-        object.__setattr__(obj, "_ha_guard", False)
 
 
 def is_mapping_auto_writable(hass: HomeAssistant, mapping: Dict[str, Any]) -> bool:

@@ -114,15 +114,3 @@ async def test_write_to_read_only_mapping_is_denied_before_the_object_changes(mo
     assert changes == []
     assert app.responses == []
     assert scheduled == []
-
-
-async def test_write_echo_from_home_assistant_is_not_forwarded(monkeypatch) -> None:
-    obj, _ = _published_value(1.0)
-    obj._ha_guard = True
-    publisher = FakePublisher(obj)
-    app, scheduled = _hub_app(obj, publisher, monkeypatch)
-
-    await app.do_WritePropertyRequest(_write_request(5.0))
-
-    assert float(obj.presentValue) == pytest.approx(5.0)
-    assert scheduled == []

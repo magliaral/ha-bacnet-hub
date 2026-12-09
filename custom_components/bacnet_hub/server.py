@@ -19,12 +19,6 @@ from bacpypes3.apdu import (
     UnconfirmedCOVNotificationRequest,
     WritePropertyRequest,
 )
-from bacpypes3.pdu import Address
-
-# Service mixins (enable standard services including COV)
-from bacpypes3.service.device import WhoIsIAmServices
-from bacpypes3.service.object import ReadWritePropertyServices
-from bacpypes3.service.cov import ChangeOfValueServices
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 
 from .helpers.tasks import cancel_tasks, create_logged_task
@@ -221,14 +215,10 @@ async def _wait_port_free(address_str: str) -> None:
 
 # ----------------------------- HubApp ---------------------------------------
 
-class HubApp(
-    Application,
-    WhoIsIAmServices,            # I-Am / Who-Is
-    ReadWritePropertyServices,   # Read/WriteProperty(+Multiple)
-    ChangeOfValueServices,       # SubscribeCOV + COV Notifications
-):
+class HubApp(Application):
     """
-    Application with standard services enabled.
+    bacpypes3 Application (which includes the standard services: Who-Is/I-Am,
+    Read/WriteProperty(Multiple), COV).
     Mirrors WriteProperty(presentValue) from BACnet to HA when mapping exists.
     """
     def __init__(self, *args, publisher: Optional[BacnetPublisher] = None, **kwargs):
@@ -317,8 +307,7 @@ class HubApp(
         1) Deny presentValue writes to read-only mappings before the object changes
         2) Standard handling via superclass: writes the local object; bacpypes3
            passes the change to its COV detection, which notifies subscribers
-        3) If presentValue was affected: forward to Publisher (BACnet -> HA),
-           unless it was an echo from HA (Echo-Guard)
+        3) If presentValue was affected: forward to Publisher (BACnet -> HA)
         """
         obj = None
         mapping = None
@@ -362,11 +351,6 @@ class HubApp(
                 obj = self.publisher.by_oid.get(oid)
             if not obj:
                 _LOGGER.debug("WriteProperty: Object not found in publisher: %r", oid)
-                return
-
-            # Echo-Guard: was this change triggered by HA?
-            if getattr(obj, "_ha_guard", False):
-                _LOGGER.debug("WriteProperty: Echo-Guard active for %r, skipping", oid)
                 return
 
             new_value = getattr(obj, "presentValue", None)
@@ -485,8 +469,9 @@ class BacnetHubServer:
         if not network_port_object_class:
             raise RuntimeError(f"vendor identifier {self.vendor_identifier} missing network port object class")
 
-        # Address for NetworkPort
-        address = self.address_str or ("host:0" if self.foreign else "host")
+        # Address for NetworkPort (always set: _normalize_address falls back
+        # to the detected local address)
+        address = self.address_str
 
         # Device object
         device_object = device_object_class(
@@ -555,18 +540,9 @@ class BacnetHubServer:
             await asyncio.sleep(1.0)
             if self.app is not app:
                 return
-            dev = getattr(app, "device_object", None)
-            if not dev:
-                raise RuntimeError("Local device not found")
-            req = IAmRequest(
-                iAmDeviceIdentifier=dev.objectIdentifier,
-                maxAPDULengthAccepted=int(dev.maxApduLengthAccepted),
-                segmentationSupported=dev.segmentationSupported,
-                vendorID=int(dev.vendorIdentifier),
-            )
-            req.pduDestination = Address("*:*")
-            await app.request(req)
-            _LOGGER.debug("I-Am sent (broadcast *:*)")
+            # global broadcast
+            app.i_am()
+            _LOGGER.debug("I-Am sent")
         except asyncio.CancelledError:
             return
         except Exception as e:
