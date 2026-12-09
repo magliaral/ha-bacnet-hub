@@ -6,6 +6,44 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- A write, release or `set_out_of_service` that the device refused ended
+  in an unhandled bacpypes3 exception instead of an error message, and with
+  several targets the remaining targets were skipped. The device's reason is
+  now reported as an error naming the object; for switch and number
+  entities the message is translated in the frontend.
+- A write that failed or was not answered in time was sent up to two more
+  times, once with the priority in the array index field. Every write is
+  now sent exactly once; retransmissions within the BACnet transaction stay
+  with bacpypes3.
+- A write that the device did not answer was reported as failed after
+  2.5 s while bacpypes3 kept resending it; a late resend could reach the
+  device after a newer command and restore the old value. The failure is
+  now reported once bacpypes3 has stopped resending.
+- Device discovery sent a second Who-Is when the first one found nothing,
+  which an outer timeout always cut off. It now sends one.
+- A COV notification that a device sent before acknowledging the
+  subscription was refused as unknown. The subscription is now registered
+  before the request goes out.
+- A value that the object's datatype cannot take ended in an unhandled
+  exception; it is now reported as an error naming the object.
+- When a device did not answer the cancellation of a property subscription,
+  the object's own COV subscription was not cancelled either.
+- A full COV table or a missing object marked the `priorityArray`
+  subscription as unsupported for all objects of that type until the next
+  restart. Only a refusal by the device is remembered now; everything else
+  is retried at the next subscription.
+
+### Changed
+
+- A write to a device that does not answer now fails after about 12 s
+  instead of 2.5 s (APDU timeout 3 s, three retries), so no resend of it
+  is left over.
+- Writes from the BACnet side to Home Assistant are logged on debug level
+  instead of info. Failed writes to a device are logged as warnings with
+  the object and the device's reason, without values.
+
 ## [2.4.8] - 2026-12-08
 
 ### Fixed
