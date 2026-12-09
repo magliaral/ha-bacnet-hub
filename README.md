@@ -121,6 +121,12 @@ The hub answers and sends `Who-Is` on the local segment and imports the points
 of every device that responds. New devices are picked up on the fly; the
 network is rescanned every 15 minutes.
 
+Every supported object in a device's object list becomes a point, whatever
+the number of objects. A device that reports a `databaseRevision` has its
+object list read again only when the revision changes. If a device stops
+answering during the import, the points read so far are created and the
+rest follows with the next attempt.
+
 ### Supported point types
 
 | BACnet object | Home Assistant entity |
@@ -140,11 +146,32 @@ Outputs are commandable when the object has a `priorityArray`.
 
 The hub subscribes to change-of-value (COV) notifications for every imported
 point, so value and status changes arrive immediately. On commandable points
-the priority array is subscribed as well where the device supports it; on
-devices that do not, it is re-read one second after every value change and
-polled every 30 seconds, so a change to the priority array that does not
-change the value itself can take up to 30 seconds to show. The relinquish
-default is read at import and after every write from Home Assistant.
+the priority array is subscribed as well where the device supports it.
+
+Besides that, the hub reads points in the background, per device and
+bundled into as few ReadPropertyMultiple requests as the device allows:
+
+- A point whose COV subscription the device declines (COV table full, COV
+  not supported, subscription refused) is read every 5 minutes instead and
+  stays available as long as it answers. The hub tries one such point per
+  object type again, first 5 minutes after the refusal and then, while the
+  device keeps declining, longer each time, up to an hour; once the device
+  accepts, the other points follow. A device whose COV table is full, or
+  that declined COV for 4 points of an object type without accepting one,
+  is not asked for each of the remaining points. The size of a device's COV
+  table therefore never limits how many points are imported. One log line
+  per device reports how many points are read instead of subscribed.
+- On commandable points whose priority array is not subscribed, the
+  priority array and the relinquish default are read every 5 minutes and
+  one second after every value change. A change to the priority array that
+  does not change the value itself can take up to 5 minutes to show.
+- Points with a working COV subscription are read every 15 minutes as a
+  check.
+
+Writes from Home Assistant and the read-back after them are sent right away
+and never wait for a background read. After a firmware update, or when a
+device comes back after an outage, the hub asks it again for everything it
+declined before.
 
 ### Requests and unreachable devices
 
@@ -323,10 +350,13 @@ with the BACnet device properties (object name, description, model, firmware,
 vendor, system status) and the network settings (IP address, subnet mask, MAC
 address).
 
-**Download diagnostics** on the integration's page adds the request queue per
-device (open and queued requests, silent state, counters), the COV state of
-every imported point and the property subscriptions a device declined.
-Devices are listed by instance number; the file contains no addresses.
+**Download diagnostics** on the integration's page adds, per device, the
+request queue (open and queued requests, silent state, counters), how the
+device is read (ReadPropertyMultiple in use, objects per request), the
+background reads (points, intervals, counters, declined COV subscriptions)
+and the property subscriptions it declined; per point, the update mode
+(`cov` or `poll`), the poll interval and the COV state. Devices are listed
+by instance number; the file contains no addresses.
 
 ## Limitations
 
@@ -334,8 +364,10 @@ Devices are listed by instance number; the file contains no addresses.
 - One hub per Home Assistant instance.
 - Mappings are managed through labels only; there is no manual mapping editor.
 - Published `multiStateValue` objects have no mirror entity.
-- On devices that do not support COV for the priority array, changes to it
-  that leave the value unchanged appear with up to 30 seconds delay.
+- Points whose COV subscription the device declines show changes with up
+  to 5 minutes delay. On devices that do not support COV for the priority
+  array, changes to it that leave the value unchanged also appear with up
+  to 5 minutes delay.
 
 ## Troubleshooting
 
@@ -349,6 +381,9 @@ Devices are listed by instance number; the file contains no addresses.
   other application.
 - **A write from the BACnet side is rejected:** the entity type is not in the
   list of supported write targets above.
+- **Client points update only every few minutes:** the device declined
+  their COV subscription; the diagnostics download shows the update mode
+  of every point. They are subscribed again as soon as the device accepts.
 - **Client points do not update:** confirm the device supports COV for the
   object, then reload with `bacnet_hub.reload`. For a closer look, enable the
   bacpypes3 debug option, reproduce the problem, and disable it again.

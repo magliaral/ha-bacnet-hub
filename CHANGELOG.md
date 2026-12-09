@@ -8,10 +8,32 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
-- Diagnostics download for the hub: the request queue per device, the COV
-  state of every imported point and the property subscriptions a device
-  declined. Devices appear under their instance number; addresses are left
-  out.
+- All supported objects of a device are imported, however many there are;
+  the import used to stop after the first 128 entries of the object list.
+  Devices with more objects get the additional points as enabled entities
+  with the update. If a device stops answering during the import, the
+  points read so far are created and the rest follows with the import
+  retry.
+- A point whose COV subscription the device declines (COV table full, COV
+  not supported, subscription refused) is read every 5 minutes and stays
+  available, instead of showing as unavailable and being subscribed again
+  and again. The hub tries one such point per object type again, first
+  after 5 minutes and then with a growing pause of up to an hour, and
+  subscribes the others once the device accepts. Once a device has run out
+  of COV resources, the remaining points are read without asking the
+  device for each of them; the same applies to an object type for which
+  the device declined COV for 4 points without accepting one. One log line
+  per device names the number of such points and the reasons.
+- Points are read in the background per device, bundled into as few
+  ReadPropertyMultiple requests as the device allows: points with a working
+  COV subscription every 15 minutes as a check, the points above every
+  5 minutes. Values from a background read never overwrite a newer COV
+  value or read-back.
+- Diagnostics download for the hub: the request queue per device, how the
+  device is read, its background reads with the declined COV subscriptions,
+  the update mode and COV state of every imported point and the property
+  subscriptions a device declined. Devices appear under their instance
+  number; addresses are left out.
 
 ### Fixed
 
@@ -42,7 +64,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   from the hub caused an exception in a bacpypes3 callback. This is now
   logged on debug level, and only the newest pending notification per
   object is kept.
-
 - A write, release or `set_out_of_service` that the device refused ended
   in an unhandled bacpypes3 exception instead of an error message, and with
   several targets the remaining targets were skipped. The device's reason is
@@ -72,6 +93,32 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- The priority array and relinquish default of commandable points whose
+  device does not support COV for the priority array are read every
+  5 minutes instead of every 30 seconds, together with the other background
+  reads of the device. They are still read one second after every value
+  change and after writes and releases from Home Assistant.
+- Points, device data and read-backs are read with ReadPropertyMultiple for
+  many objects at once. The first request size follows what the device
+  announces in its I-Am (maximum APDU length, segmentation); answers that
+  are too large make the requests smaller. An object that makes a whole
+  request fail is read on its own until the next import. A device that
+  does not support ReadPropertyMultiple, or leaves it unanswered while it
+  answers single reads, is read property by property and asked again after
+  an hour.
+- A device that refuses to send its object list in one piece (Error,
+  Reject, or an abort for a too long answer or missing resources) has it
+  read element by element, 4 elements at a time and without a limit.
+- A device whose `databaseRevision` has not changed since the last complete
+  import does not have its object list read again at a rescan.
+- The hub's BACnet device accepts APDUs of 1476 bytes and up to 64 segments
+  (was 1024 bytes and 16 segments), so devices can send long object lists
+  and large ReadPropertyMultiple answers in fewer requests.
+- COV subscriptions get a lease of 600 to 719 seconds, chosen at random per
+  subscription, so the renewals of points subscribed together spread out.
+- After a firmware update, or when a device comes back after an outage, the
+  hub forgets which subscriptions and requests the device declined and asks
+  again.
 - A write to a device that does not answer now fails after about 12 s
   instead of 2.5 s (APDU timeout 3 s, three retries), so no resend of it
   is left over.
