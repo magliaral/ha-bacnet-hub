@@ -13,7 +13,9 @@ from bacpypes3.vendor import get_vendor_info
 from bacpypes3.object import ObjectType, PropertyIdentifier
 from bacpypes3.basetypes import IPMode, HostNPort, BDTEntry
 from bacpypes3.apdu import (
+    AbortPDU,
     ConfirmedCOVNotificationRequest,
+    ConfirmedRequestPDU,
     IAmRequest,
     SimpleAckPDU,
     UnconfirmedCOVNotificationRequest,
@@ -28,6 +30,7 @@ from .helpers.bacnet import (
     prefix_to_netmask as _prefix_to_netmask,
 )
 from .publisher import BacnetPublisher
+from .protocol.throttle import PeerThrottle
 from .const import (
     CONF_DEVICE_DESCRIPTION,
     CONF_DEVICE_NAME,
@@ -231,10 +234,48 @@ class HubApp(Application):
         # (address, subscriber process id, monitored object). See
         # client_runtime.CovObjectSubscription.
         self._hub_cov_contexts: dict[tuple[Any, int, Any], Any] = {}
+        self.throttle = PeerThrottle(lambda apdu: Application.request(self, apdu))
 
     def close(self) -> None:
+        self.throttle.close()
         cancel_tasks(self._bg_tasks)
         super().close()
+
+    def request(self, apdu):
+        """Confirmed requests pass the per-device throttle; it hands them to
+        bacpypes3 once admitted."""
+        if isinstance(apdu, ConfirmedRequestPDU):
+            return self.throttle.request(apdu)
+        return super().request(apdu)
+
+    async def confirmation(self, apdu) -> None:
+        # Answers of the device, not the local abort bacpypes3 builds when it
+        # gives up on a transaction (sent as client, apduSrv false).
+        if not (isinstance(apdu, AbortPDU) and not apdu.apduSrv):
+            self.throttle.heard_from(apdu.pduSource)
+        await super().confirmation(apdu)
+
+    async def indication(self, apdu) -> None:
+        self.throttle.heard_from(apdu.pduSource)
+        await super().indication(apdu)
+
+    def cov_confirmation(self, cov, future) -> None:
+        """Outcome of a confirmed COV notification to a subscriber.
+
+        bacpypes3 calls ``future.result()`` here, so a subscriber that
+        rejects or misses a notification would surface as an exception in a
+        callback. Nothing is retried: the next change notifies again.
+        """
+        if future.cancelled():
+            return
+        err = future.exception()
+        if err is not None:
+            _LOGGER.debug(
+                "COV notification for %s to %s not confirmed: %r",
+                getattr(cov, "obj_id", None),
+                getattr(cov, "client_addr", None),
+                err,
+            )
 
     async def do_IAmRequest(self, apdu: IAmRequest):
         parent_handler = getattr(super(), "do_IAmRequest", None)
