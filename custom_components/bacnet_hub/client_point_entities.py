@@ -21,6 +21,7 @@ from homeassistant.helpers.typing import StateType
 
 from .const import DOMAIN, KEY_CLIENT_POINT_ENTITIES, POINT_MISSING_KEY
 from .helpers.tasks import create_logged_task
+from .protocol.errors import FailureKind, classify
 from .client_runtime import (
     CLIENT_COV_IAM_REFRESH_MIN_SECONDS,
     CLIENT_COV_LEASE_SECONDS,
@@ -674,7 +675,7 @@ class BacnetClientPointEntityBase(BacnetClientPointBase):
             if outcome is not None:
                 # unknown-object: the device dropped the object and with it
                 # the subscription, so there is nothing left to warn about.
-                gone = str(getattr(outcome, "errorCode", "")) == "unknown-object"
+                gone = classify(outcome) is FailureKind.MISSING
                 log = _LOGGER.warning if final and not gone else _LOGGER.debug
                 log(
                     "COV cancel for %s not accepted (%s); the device keeps the "
@@ -761,7 +762,7 @@ class BacnetClientPointEntityBase(BacnetClientPointBase):
                 )
             self._cov_context = opened_context
             self._cov_registered = False
-            if last_err is not None and "unknown-object" in str(last_err):
+            if last_err is not None and classify(last_err) is FailureKind.MISSING:
                 _LOGGER.info(
                     "Device %s no longer has %s; marking the point as missing",
                     address,
