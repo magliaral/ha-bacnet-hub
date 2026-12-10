@@ -64,8 +64,9 @@ the device page; they stay disabled across restarts.
 
 ## Options
 
-Settings → Devices & services → BACnet Hub → **Configure** offers the device
-settings above plus:
+Settings → Devices & services → BACnet Hub → **Configure** opens a menu with
+**Settings** and **Customize points** (see [Point settings](#point-settings)).
+**Settings** offers the device settings above plus:
 
 - **Write priority** (`8`–`16`, default `8`): the BACnet priority used for
   every write to a commandable point of any client device. `8` is *Manual
@@ -216,11 +217,36 @@ bundled into as few ReadPropertyMultiple requests as the device allows:
   does not change the value itself can take up to 5 minutes to show.
 - Points with a working COV subscription are read every 15 minutes as a
   check.
+- Points whose COV is switched off in their [point settings](#point-settings)
+  are read every 5 minutes and never subscribed.
 
 Writes from Home Assistant and the read-back after them are sent right away
 and never wait for a background read. After a firmware update, or when a
 device comes back after an outage, the hub asks it again for everything it
 declined before.
+
+### Names, units and limits
+
+A device can change the names and other descriptions of its points without
+changing its object list. Once an hour the hub reads them again, bundled
+like the background reads: object name, description, unit, state texts and
+number of states, active and inactive texts, limits (`minPresValue`,
+`maxPresValue`, `resolution`) and whether the object is commandable. The
+entities show the changes without a reload, under the same entity ID. When a
+point was imported without its name, the first run comes after 5 minutes.
+
+- A property the device does not answer keeps its known value.
+- A limit of NaN counts as not reported, a limit of infinity as no limit on
+  that side. A `number` entity whose device reports no limits has Home
+  Assistant's default range of 0 to 100.
+- A point that becomes commandable, or stops being commandable, in a way
+  that would move it to another platform keeps its entity until the next
+  import of the device's points, at the latest after a reload.
+
+Every imported device has a **Refresh metadata** button
+(`button.bacnet_doi_<device instance>_refresh_metadata`, under
+*Configuration* on the device page) that reads them at once. If the device
+does not answer, pressing it shows an error.
 
 ### Requests and unreachable devices
 
@@ -301,6 +327,38 @@ including multi-state outputs) expose two extra state attributes:
   database).
 - `relinquish_default`: the value that applies when no slot is occupied.
 
+### Point settings
+
+**Configure → Customize points** changes single imported points. Choose the
+device (skipped when there is only one) and the point; customized points are
+marked with ✎. Only settings that differ from the defaults are stored, so
+points you leave alone keep the hub's defaults, and existing installations
+need no change. **Save and close** stores the settings and reloads the
+integration.
+
+| Setting | Choices | Offered for |
+| --- | --- | --- |
+| Platform | The default platform, or its read-only counterpart: `sensor` for `number` and `select`, `binary_sensor` for `switch` | Points shown as `number`, `switch` or `select` by default |
+| Use COV | On (default), or off: the point is not subscribed and is read every 5 minutes | All points |
+| State class | Automatic (default, see [Units](#units)), none, or a state class Home Assistant allows with the point's unit | Analog points that can be shown as sensors; applies while they are |
+| Write target | Present value at the write priority (default), or relinquish default | Commandable points |
+
+- **Platform:** a read-only point cannot be written through its entity; the
+  services such as `release` and `write_property` still work. A new platform
+  changes the domain part of the entity ID, for example
+  `number.bacnet_doi_1031010_av_1` becomes `sensor.bacnet_doi_1031010_av_1`.
+  Name, icon, area and labels move with it, as do the disabled and hidden
+  states; history and long-term statistics stay with the old entity ID.
+  Adjust automations, scripts and dashboards that use the old ID. Choosing
+  the default platform again moves the entity back. An earlier version of
+  the hub shows the point on its default platform again and leaves the
+  moved entity behind; reset the platform before going back.
+- **Write target relinquish default:** the entity writes the object's
+  `relinquishDefault` without a priority, the value the object takes while no
+  priority slot is commanded. The value shown changes only while no slot is
+  active; the hub reads the point back right after the write.
+  `bacnet_hub.set_present_value` keeps writing the present value.
+
 ### Safety on running plants
 
 - **Priority:** writes from Home Assistant use the configured write
@@ -313,6 +371,11 @@ including multi-state outputs) expose two extra state attributes:
   write the priority array itself, which BACnet defines as read-only.
 - **One write per command:** the hub never repeats a write (see above) and
   re-reads the point right after it.
+- **Relinquish default:** with this write target in the
+  [point settings](#point-settings), the entity writes without a priority
+  and changes the value the object falls back to. Many devices store
+  `relinquishDefault` in non-volatile memory, so do not write it from
+  automations that run often.
 - **Targets:** a device, area or label as target stands for the BACnet
   points in it; its other entities, such as the device's diagnostic
   entities, are left out.
@@ -501,7 +564,12 @@ to use in automations:
 - Diagnostic entities of an imported device:
   `binary_sensor.bacnet_doi_<device instance>_connection`,
   `sensor.bacnet_doi_<device instance>_cov_subscriptions` and
-  `sensor.bacnet_doi_<device instance>_polled_points`.
+  `sensor.bacnet_doi_<device instance>_polled_points`; its
+  **Refresh metadata** button:
+  `button.bacnet_doi_<device instance>_refresh_metadata`.
+
+A platform chosen in the [point settings](#point-settings) changes only the
+`<platform>` part of a point's entity ID.
 
 ## Diagnostics
 
@@ -516,9 +584,11 @@ and, for a foreign device, the state of the registration (registered,
 refused with result code, expired; counters, next attempt). It adds, per
 device, the size of its object list, the request queue (open and queued requests, silent state, counters), how the
 device is read (ReadPropertyMultiple in use, objects per request), the
-background reads (points, intervals, counters, declined COV subscriptions)
-and the property subscriptions it declined; per point, the update mode
-(`cov` or `poll`), the poll interval and the COV state. Devices are listed
+background reads (points, intervals, counters, declined COV subscriptions),
+the property subscriptions it declined and the metadata runs (runs, failed
+runs, points changed by the last run, time since the last and until the next
+run); per point, the update mode (`cov` or `poll`), the poll interval, the
+COV state and its point settings, if it has any. Devices are listed
 by instance number; the file contains no addresses.
 
 ## Limitations
@@ -554,8 +624,9 @@ by instance number; the file contains no addresses.
 - **A write from the BACnet side is rejected:** the entity type is not in the
   list of supported write targets above.
 - **Client points update only every few minutes:** the device declined
-  their COV subscription; the diagnostics download shows the update mode
-  of every point. They are subscribed again as soon as the device accepts.
+  their COV subscription, or COV is switched off in their point settings;
+  the diagnostics download shows the update mode of every point. Points
+  the device declined are subscribed again as soon as it accepts.
 - **Client points do not update:** confirm the device supports COV for the
   object, then reload with `bacnet_hub.reload`. For a closer look, enable the
   bacpypes3 debug option, reproduce the problem, and disable it again.

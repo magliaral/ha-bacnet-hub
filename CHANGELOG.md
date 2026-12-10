@@ -77,6 +77,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   for devices again; when it stops, it withdraws the registration. The
   diagnostics download shows the network mode and the registration state.
   Existing installations stay in the local mode.
+- Metadata of imported points is read again every hour: object name,
+  description, unit, state texts and number of states, active and inactive
+  texts, limits and commandability. Entities show changes without a reload
+  and keep their entity ID; a property the device does not answer keeps its
+  known value. The first run comes 5 minutes after an import that left a
+  point without its name. A **Refresh metadata** button per device
+  (configuration entity) reads them at once. A change of commandability
+  that would move a point to another platform waits for the next import.
+- **Configure → Customize points** changes single imported points: show a
+  writable point read-only (`sensor` or `binary_sensor`), switch COV off
+  (the point is then read every 5 minutes), choose the state class of a
+  sensor, or let a commandable point's entity write `relinquishDefault`
+  without a priority instead of the present value at the write priority.
+  Only settings that differ from the defaults are stored, under
+  `point_overrides` in the options; points without settings and existing
+  installations behave as before. A new platform changes the domain part
+  of the entity ID; name, icon, area, labels and the disabled and hidden
+  states move with the entity, history and statistics stay with the old ID.
+  The diagnostics download shows the metadata runs per device and the
+  settings per point.
 
 ### Fixed
 
@@ -153,6 +173,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- **Configure** opens a menu: **Settings** holds the options offered so
+  far, **Customize points** the new point settings.
+- **Going back to an earlier version** after changing a point's platform:
+  the earlier version shows the point on its default platform again, with
+  its old entity ID, name and area; the entity on the chosen platform stays
+  as "no longer provided" until `bacnet_hub.remove_missing_points` removes
+  it; the **Refresh metadata** button stays the same way until deleted. The
+  point settings stay in the options and apply again after the next update.
+  Resetting the platform before going back avoids this.
 - A foreign device registration set by hand in the config entry (`foreign`,
   `ttl`; no option in earlier versions) keeps working until the options are
   saved with a network mode, and the options show it as defaults. Without
