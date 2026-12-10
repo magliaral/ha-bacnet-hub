@@ -54,14 +54,23 @@ def parse_device_status(value: Any) -> tuple[int | None, str | None]:
     """
     if value is None:
         return None, None
+    candidates: list[Any] = [value]
     if isinstance(value, str):
-        text = value.strip()
+        # "operational-read-only", "operationalReadOnly", "OPERATIONAL_READ_ONLY",
+        # "DeviceStatus.operational" or "1"
+        text = value.strip().rsplit(".", 1)[-1]
         if not text:
             return None, None
-        value = int(text) if text.isdigit() else re.sub(r"[\s_]+", "-", text)
-    try:
-        status = DeviceStatus(value)
-    except (TypeError, ValueError):
+        candidates = (
+            [int(text)] if text.isdigit() else [text, re.sub(r"[\s_]+", "-", text.lower())]
+        )
+    for candidate in candidates:
+        try:
+            status = DeviceStatus(candidate)
+            break
+        except (TypeError, ValueError):
+            continue
+    else:
         return None, None
     label = str(status)
     if not label or label[0].isdigit():
@@ -146,11 +155,14 @@ def mac_colon_text(value: Any) -> str | None:
 
 def mac_from_ip_port(ip_address: Any, udp_port: Any) -> str | None:
     """The BACnet/IP MAC (four address octets and the port) as hex digits."""
+    address = ipv4_text(ip_address)
     try:
-        packed = ipaddress.IPv4Address(str(ip_address or "").strip()).packed
         port = int(udp_port)
     except (TypeError, ValueError):
         return None
+    if address is None:
+        return None
+    packed = ipaddress.IPv4Address(address).packed
     if not 0 <= port <= 0xFFFF:
         return None
     return (packed + port.to_bytes(2, "big")).hex().upper()
@@ -163,6 +175,10 @@ def ipv4_text(value: Any) -> str | None:
     try:
         if isinstance(value, (bytes, bytearray)):
             return str(ipaddress.IPv4Address(bytes(value)))
-        return str(ipaddress.IPv4Address(str(value).strip()))
+        parts = str(value).strip().split(".")
+        if len(parts) != 4 or not all(part.isdigit() for part in parts):
+            return None
+        # int() per octet also takes zero-padded text such as "192.168.001.010"
+        return str(ipaddress.IPv4Address(bytes(int(part) for part in parts)))
     except ValueError:
         return None

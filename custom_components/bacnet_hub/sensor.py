@@ -23,6 +23,12 @@ from .const import (
 )
 from .client_point_entities import BacnetClientPointSensor
 from .client_updates import entry_client_updates
+from .device_health import (
+    BacnetDevicePointCount,
+    async_clear_device_health,
+    async_update_device_health,
+    setup_device_entities,
+)
 from .helpers.tasks import create_logged_task
 from .protocol.reads import device_reader
 from .protocol.throttle import PeerSilentError
@@ -38,6 +44,7 @@ from .client_runtime import (
     HUB_DIAGNOSTIC_SCAN_INTERVAL,
     NETWORK_DIAGNOSTIC_KEYS,
     _client_cache_get,
+    _client_cache_set,
     _client_cov_signal,
     _client_cov_unsupported,
     _client_id,
@@ -292,6 +299,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
                 f"object-list read failed for {instance} ({address})"
             ) from err
         object_list = read_list.points
+        _client_cache_set(hass, entry.entry_id, client_id, {"object_list_size": read_list.size})
         # Objects isolated by failed batch reads get another chance now.
         device_reader(app, address).reset_quarantine()
         if read_list.network_port is not None:
@@ -703,9 +711,21 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
     if published_entities:
         async_add_entities(published_entities)
 
+    setup_device_entities(
+        hass,
+        entry,
+        async_add_entities,
+        lambda client_id, client_instance: [
+            BacnetDevicePointCount(hass, entry.entry_id, client_id, client_instance, key)
+            for key in ("cov_subscriptions", "polled_points")
+        ],
+    )
+    entry.async_on_unload(lambda: async_clear_device_health(hass, entry.entry_id))
+
     @callback
     def _schedule_hub_diag_refresh(_now) -> None:
         async_dispatcher_send(hass, _hub_diag_signal(entry.entry_id))
+        async_update_device_health(hass, entry.entry_id)
 
     unsub_hub_diag = async_track_time_interval(
         hass,

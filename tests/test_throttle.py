@@ -407,6 +407,43 @@ async def test_unanswered_multiple_read_does_not_silence_the_device(throttle, ne
     assert network.has(single)
 
 
+
+async def test_contact_tracks_the_last_packet_and_the_first_unanswered_request(
+    throttle, network, clock
+) -> None:
+    assert throttle.contact(DEVICE) is None
+    first = _read()
+    throttle.request(first)
+    assert throttle.contact(DEVICE) == (None, None, 0)
+
+    clock.now = 10.0
+    throttle.heard_from(DEVICE)
+    network.future(first).set_result("answer")
+    clock.now = 20.0
+    multiple = ReadPropertyMultipleRequest(destination=DEVICE)
+    throttle.request(multiple)
+    network.future(multiple).set_exception(_no_response())
+    await _settle()
+    clock.now = 50.0
+    # Unanswered since 20, heard last at 10; a later timeout keeps the start.
+    second = _read(instance=2)
+    throttle.request(second)
+    network.future(second).set_exception(_no_response())
+    await _settle()
+    clock.now = 80.0
+    assert throttle.contact(DEVICE) == (70.0, 60.0, 2)
+
+    throttle.heard_from(DEVICE)
+    assert throttle.contact(DEVICE) == (0.0, None, 0)
+
+
+async def test_unanswered_notifications_say_nothing_about_reachability(throttle, network) -> None:
+    notification = _notification()
+    throttle.request(notification)
+    network.future(notification).set_exception(_no_response())
+    await _settle()
+    assert throttle.contact(DEVICE) == (None, None, 0)
+
 # --- timeouts -------------------------------------------------------------------
 
 

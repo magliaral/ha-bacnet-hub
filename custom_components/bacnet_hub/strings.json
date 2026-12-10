@@ -103,5 +103,35 @@
     "write_not_encodable": {
       "message": "{target}: the value cannot be encoded for this object ({reason})"
     }
+  },
+  "entity": {
+    "binary_sensor": {
+      "connection": {
+        "name": "Connection",
+        "state_attributes": {
+          "last_contact": {
+            "name": "Last contact"
+          }
+        }
+      }
+    },
+    "sensor": {
+      "cov_subscriptions": {
+        "name": "COV subscriptions"
+      },
+      "polled_points": {
+        "name": "Polled points"
+      }
+    }
+  },
+  "issues": {
+    "device_unreachable": {
+      "title": "BACnet device {device} is unreachable",
+      "description": "The BACnet device {device} (instance {instance}) has not answered for more than 15 minutes. Its points are unavailable until it answers again. Check its power supply and network connection. This message disappears once the device answers again."
+    },
+    "port_in_use": {
+      "title": "BACnet port {port} is in use",
+      "description": "The BACnet Hub cannot start because another program uses UDP port {port}, for example a second BACnet integration or add-on. Stop that program or give the hub another address or port in its options. Home Assistant keeps retrying the setup; this message disappears once the hub has started."
+    }
   }
 }

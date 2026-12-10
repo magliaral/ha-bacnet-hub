@@ -502,6 +502,7 @@ async def test_object_list_keeps_supported_point_objects_in_order() -> None:
         ("multi-state-value", 2),
     ]
     assert result.network_port == 1
+    assert result.size == 6
     assert device.targets == {"device,1031010"}
 
 

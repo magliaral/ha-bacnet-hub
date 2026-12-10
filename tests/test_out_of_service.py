@@ -238,6 +238,7 @@ async def test_handle_points_update_sets_attributes_on_sensor_and_switch(monkeyp
         "status_flags": {
             "in_alarm": False, "fault": True, "overridden": False, "out_of_service": False,
         },
+        "update_mode": "none",
     }
     assert "priority_array" not in sensor._attr_extra_state_attributes
     assert switch._attr_extra_state_attributes["priority_array"] == [None] * 16

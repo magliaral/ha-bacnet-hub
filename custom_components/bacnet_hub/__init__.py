@@ -14,10 +14,11 @@ from homeassistant.components.http import StaticPathConfig
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
 from homeassistant.core import HomeAssistant, ServiceCall, ServiceResponse, SupportsResponse, callback
-from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.loader import async_get_integration
 
 from homeassistant.helpers import target as target_helper
@@ -41,6 +42,7 @@ from .const import (
     published_observer_unique_id,
 )
 from .client_runtime import _hub_device_id_set, _point_platform, _point_unique_id
+from .device_health import async_clear_device_health
 from .client_updates import KEY_CLIENT_UPDATES
 from .discovery import (
     entity_mapping_candidates,
@@ -1223,6 +1225,41 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     return True
 
 
+async def _async_start_server(hass: HomeAssistant, entry_id: str, server: Any) -> None:
+    """Start the hub's BACnet server.
+
+    A port another program holds raises ConfigEntryNotReady, so Home
+    Assistant retries the setup with a growing delay, and a repair issue
+    says why; the issue goes once the server runs.
+    """
+    from .server import PORT_IN_USE_ERRNOS
+
+    issue_id = f"port_in_use_{entry_id}"
+    try:
+        await server.start()
+    except Exception as err:
+        if getattr(server, "app", None) is not None:
+            # Failed after binding: free the port for the next attempt.
+            try:
+                await server.stop()
+            except Exception:
+                _LOGGER.debug("Stopping the half-started server failed", exc_info=True)
+        if not isinstance(err, OSError) or err.errno not in PORT_IN_USE_ERRNOS:
+            raise
+        ir.async_create_issue(
+            hass,
+            DOMAIN,
+            issue_id,
+            is_fixable=False,
+            is_persistent=False,
+            severity=ir.IssueSeverity.ERROR,
+            translation_key="port_in_use",
+            translation_placeholders={"port": str(server.udp_port)},
+        )
+        raise ConfigEntryNotReady(f"UDP port {server.udp_port} is in use") from err
+    ir.async_delete_issue(hass, DOMAIN, issue_id)
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     from .server import BacnetHubServer
 
@@ -1317,14 +1354,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         except Exception:
             _LOGGER.debug("Late friendly_name sync failed.", exc_info=True)
 
-    hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STARTED, _late_sync)
-
     server = BacnetHubServer(hass, merged_config, entry_id=entry.entry_id)
     lock = locks.setdefault(entry.entry_id, asyncio.Lock())
 
     async with lock:
-        await server.start()
+        await _async_start_server(hass, entry.entry_id, server)
 
+    hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STARTED, _late_sync)
     servers[entry.entry_id] = server
     adapter_details = await _async_network_adapter_for_ip(hass, server.ip_address)
     if adapter_details.get("mac_address"):
@@ -1474,6 +1510,9 @@ async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     data.setdefault("client_diag_cache", {}).pop(entry.entry_id, None)
     data.setdefault("client_point_cache", {}).pop(entry.entry_id, None)
     data[KEY_CLIENT_IAM_CACHE].pop(entry.entry_id, None)
+    # An entry removed while its setup was retrying was never unloaded.
+    ir.async_delete_issue(hass, DOMAIN, f"port_in_use_{entry.entry_id}")
+    async_clear_device_health(hass, entry.entry_id)
 
     removed_entities, removed_devices = _hard_cleanup_entry_registries(hass, entry.entry_id)
     if removed_entities or removed_devices:

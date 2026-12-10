@@ -60,6 +60,9 @@ def test_device_status() -> None:
     assert parse_device_status("non-operational") == (4, "non_operational")
     assert parse_device_status("download_in_progress") == (3, "download_in_progress")
     assert parse_device_status("5") == (5, "backup_in_progress")
+    assert parse_device_status("operationalReadOnly") == (1, "operational_read_only")
+    assert parse_device_status("OPERATIONAL") == (0, "operational")
+    assert parse_device_status("DeviceStatus.non_operational") == (4, "non_operational")
     # Vendor and unknown states carry no label.
     assert parse_device_status(9) == (None, None)
     assert parse_device_status("nonsense") == (None, None)
@@ -71,12 +74,15 @@ def test_addresses() -> None:
     assert ipv4_text(OctetString(b"\xc0\xa8\x01\x02")) == "192.168.1.2"
     assert ipv4_text("10.0.0.7") == "10.0.0.7"
     assert ipv4_text("999.1.1.1") is None
+    assert ipv4_text("192.168.001.010") == "192.168.1.10"
+    assert ipv4_text("1.2.3") is None
     assert ipv4_text(b"\x01\x02") is None
     assert ipv4_text(4) is None
     assert ipv4_text(None) is None
 
     assert mac_from_ip_port("192.168.1.2", 47808) == "C0A80102BAC0"
     assert mac_from_ip_port("192.168.1.2", 70000) is None
+    assert mac_from_ip_port("192.168.001.010", 47808) == "C0A8010ABAC0"
     assert mac_from_ip_port("host", 47808) is None
     assert mac_from_ip_port("192.168.1.2", None) is None
 

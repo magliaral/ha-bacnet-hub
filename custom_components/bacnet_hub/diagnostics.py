@@ -13,7 +13,12 @@ from bacpypes3.pdu import Address
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 
-from .client_runtime import _client_cov_unsupported, _entry_client_points, _point_platform
+from .client_runtime import (
+    _client_cache_get,
+    _client_cov_unsupported,
+    _entry_client_points,
+    _point_platform,
+)
 from .client_updates import ClientPointUpdates, entry_client_updates
 from .const import (
     DOMAIN,
@@ -67,13 +72,12 @@ def _reader(hass: HomeAssistant, entry_id: str, points: dict[str, dict[str, Any]
 
 
 def _update_mode(entity: Any, updates: ClientPointUpdates | None, point_key: str) -> str | None:
-    """cov, poll (the device declined COV) or none (not subscribed yet or
-    retrying); None without an entity."""
+    """The entity's update mode; None without an entity."""
+    if entity is not None:
+        return entity.update_mode
     if updates is not None and updates.in_poll_mode(point_key):
         return "poll"
-    if entity is None:
-        return None
-    return "cov" if getattr(entity, "_cov_registered", False) else "none"
+    return None
 
 
 def _cov_state(entity: Any, updates: ClientPointUpdates | None) -> dict[str, Any]:
@@ -119,6 +123,9 @@ async def async_get_config_entry_diagnostics(
                 "cov": _cov_state(entity, updates) if entity is not None else None,
             }
         devices[str(client_id)] = {
+            "object_list_size": _client_cache_get(hass, entry_id, str(client_id)).get(
+                "object_list_size"
+            ),
             "declined_property_subscriptions": sorted(
                 _client_cov_unsupported(hass, entry_id, str(client_id))
             ),

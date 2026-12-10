@@ -16,6 +16,7 @@ from homeassistant.helpers.dispatcher import async_dispatcher_send
 import custom_components.bacnet_hub.sensor as sensor_module
 from custom_components.bacnet_hub.client_runtime import (
     ClientObjectList,
+    _client_cache_get,
     _client_cache_set,
     _client_cov_unsupported,
     _client_points_get,
@@ -83,7 +84,9 @@ async def setup(tmp_path, monkeypatch) -> AsyncIterator[SimpleNamespace]:
         state.object_list_reads += 1
         if state.object_list_error is not None:
             raise state.object_list_error
-        return ClientObjectList(list(state.points), network_port=state.network_port)
+        return ClientObjectList(
+            list(state.points), network_port=state.network_port, size=len(state.points) + 2
+        )
 
     async def _point_payloads(
         app: Any, address: str, instance: int, objects: list[tuple[str, int]]
@@ -267,6 +270,7 @@ async def test_every_listed_point_is_imported(setup) -> None:
     await _i_am(setup)
 
     assert len(_client_points_get(setup.hass, ENTRY_ID, "client_5")) == 400
+    assert _client_cache_get(setup.hass, ENTRY_ID, "client_5")["object_list_size"] == 402
 
 
 async def test_unchanged_database_revision_spares_the_object_list(setup) -> None:

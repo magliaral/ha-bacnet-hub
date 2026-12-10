@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import logging
 import re
 import socket
@@ -89,6 +90,8 @@ _DEFAULT_PORT = 47808
 _BIND_RETRIES = 10
 _BIND_INITIAL_DELAY = 0.2
 _BIND_BACKOFF = 1.5
+# bind() errors of a port another socket holds (Linux/macOS, Windows)
+PORT_IN_USE_ERRNOS = frozenset({errno.EADDRINUSE, 10048})
 
 _ADDR_RE = re.compile(
     r"^\s*(?P<ip>(\d{1,3}\.){3}\d{1,3})"
@@ -180,7 +183,7 @@ async def _wait_port_free(address_str: str) -> None:
             return
         except OSError as e:
             last_err = e
-            if e.errno not in (98, 10048):
+            if e.errno not in PORT_IN_USE_ERRNOS:
                 _LOGGER.error("Preflight bind error: %s", e, exc_info=True)
                 raise
             _LOGGER.debug("Port busy (attempt %d/%d): %s – waiting %.2fs", attempt, _BIND_RETRIES, address_str, delay)

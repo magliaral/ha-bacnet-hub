@@ -22,6 +22,9 @@ Rules, per destination:
 * After a request ends without any answer (local noResponse abort), further
   requests fail at once for ``SILENCE_SECONDS``; any packet from the device
   lifts this. Writes and the hub's own COV notifications are always sent.
+* The time of the last packet from a destination and of the first request
+  it left unanswered since then are kept for the hub's reachability check
+  (``contact``).
 * Confirmed COV notifications to a subscriber keep only the newest queued
   notification per monitored object; the replaced one is cancelled (only
   bacpypes3's ``cov_confirmation`` callback waits for it).
@@ -43,7 +46,7 @@ from collections import deque
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from enum import IntEnum
-from typing import Any
+from typing import Any, NamedTuple
 
 from bacpypes3.apdu import (
     AbortPDU,
@@ -223,11 +226,24 @@ class PeerStats:
     peak_queued: int = 0
 
 
+class PeerContact(NamedTuple):
+    """Seconds since the last packet from a destination and since the first
+    request it left unanswered after that (None if there was none), and the
+    number of requests it left unanswered since that packet."""
+
+    heard_ago: float | None
+    unanswered_for: float | None
+    unanswered_requests: int = 0
+
+
 class _Peer:
     def __init__(self) -> None:
         self.queues: dict[RequestClass, deque[_Request]] = {cls: deque() for cls in RequestClass}
         self.in_flight: set[_Request] = set()
         self.silent_until = 0.0
+        self.heard_at: float | None = None
+        self.unanswered_since: float | None = None
+        self.unanswered = 0
         self.stats = PeerStats()
 
     @property
@@ -299,6 +315,21 @@ class PeerThrottle:
         peer = self._peers.get(address)
         if peer is not None:
             peer.silent_until = 0.0
+            peer.heard_at = self._clock()
+            peer.unanswered_since = None
+            peer.unanswered = 0
+
+    def contact(self, address: Any) -> PeerContact | None:
+        """Reachability of a destination; None before the first request."""
+        peer = self._peers.get(address)
+        if peer is None:
+            return None
+        now = self._clock()
+        return PeerContact(
+            None if peer.heard_at is None else now - peer.heard_at,
+            None if peer.unanswered_since is None else now - peer.unanswered_since,
+            peer.unanswered,
+        )
 
     def close(self) -> None:
         """End every queued and running request."""
@@ -469,8 +500,12 @@ class PeerThrottle:
                     outer.set_result(inner.result())
                 else:
                     outer.set_exception(err)
-            if entry.silences_peer and is_local_no_response(err):
-                self._silence(peer)
+            if is_local_no_response(err) and entry.cls is not RequestClass.NOTIFY:
+                if peer.unanswered_since is None:
+                    peer.unanswered_since = self._clock()
+                peer.unanswered += 1
+                if entry.silences_peer:
+                    self._silence(peer)
         self._pump(peer)
 
     def _silence(self, peer: _Peer) -> None:

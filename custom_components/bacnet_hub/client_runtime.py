@@ -225,12 +225,14 @@ def _diag_field_slug(key: str) -> str:
     return re.sub(r"[^a-z0-9_]+", "_", text).strip("_") or "value"
 
 
-def _doi_entity_id(instance: int | str | None, field_key: str, *, network: bool) -> str:
+def _doi_entity_id(
+    instance: int | str | None, field_key: str, *, network: bool, domain: str = "sensor"
+) -> str:
     inst = _to_int(instance)
     if inst is None:
         inst = 0
     prefix = "net_" if network else ""
-    return f"sensor.bacnet_doi_{int(inst)}_{prefix}{_diag_field_slug(field_key)}"
+    return f"{domain}.bacnet_doi_{int(inst)}_{prefix}{_diag_field_slug(field_key)}"
 
 
 def _point_entity_id(
@@ -1138,6 +1140,8 @@ class ClientObjectList(NamedTuple):
     # Instance of the first network-port object in the list; the device-data
     # refresh reads it.
     network_port: int | None = None
+    # Entries of the whole list, supported or not (for diagnostics)
+    size: int = 0
 
 
 async def _read_client_object_list(
@@ -1152,13 +1156,14 @@ async def _read_client_object_list(
     """
     network_port: int | None = None
     points: list[tuple[str, int]] = []
-    for object_type, instance in await read_object_list(app, address, int(client_instance)):
+    object_list = await read_object_list(app, address, int(client_instance))
+    for object_type, instance in object_list:
         if network_port is None and object_type == ObjectType.networkPort:
             network_port = int(instance)
         type_info = _supported_point_type(object_type)
         if type_info:
             points.append((type_info[1], int(instance)))
-    return ClientObjectList(points, network_port=network_port)
+    return ClientObjectList(points, network_port=network_port, size=len(object_list))
 
 
 async def _discover_remote_clients(server: Any) -> list[tuple[int, str]]:

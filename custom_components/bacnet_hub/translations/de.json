@@ -103,5 +103,35 @@
     "write_not_encodable": {
       "message": "{target}: Der Wert lässt sich für dieses Objekt nicht kodieren ({reason})"
     }
+  },
+  "entity": {
+    "binary_sensor": {
+      "connection": {
+        "name": "Verbindung",
+        "state_attributes": {
+          "last_contact": {
+            "name": "Letzter Kontakt"
+          }
+        }
+      }
+    },
+    "sensor": {
+      "cov_subscriptions": {
+        "name": "COV-Abos"
+      },
+      "polled_points": {
+        "name": "Gepollte Punkte"
+      }
+    }
+  },
+  "issues": {
+    "device_unreachable": {
+      "title": "BACnet-Gerät {device} ist nicht erreichbar",
+      "description": "Das BACnet-Gerät {device} (Instanz {instance}) antwortet seit über 15 Minuten nicht. Seine Datenpunkte bleiben nicht verfügbar, bis es wieder antwortet. Bitte Stromversorgung und Netzwerkverbindung des Geräts prüfen. Dieser Hinweis verschwindet, sobald das Gerät wieder antwortet."
+    },
+    "port_in_use": {
+      "title": "BACnet-Port {port} ist belegt",
+      "description": "Der BACnet Hub kann nicht starten, weil ein anderes Programm den UDP-Port {port} belegt, zum Beispiel eine zweite BACnet-Integration oder ein Add-on. Bitte dieses Programm beenden oder dem Hub in seinen Optionen eine andere Adresse oder einen anderen Port geben. Home Assistant versucht die Einrichtung weiter; dieser Hinweis verschwindet, sobald der Hub gestartet ist."
+    }
   }
 }

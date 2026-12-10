@@ -212,10 +212,13 @@ class BacnetClientPointBase:
             self._attr_name = base_name
 
         self._apply_point_state(point)
+        self._attr_extra_state_attributes = self._state_attributes(point)
+        self.async_write_ha_state()
+
+    def _state_attributes(self, point: dict[str, Any]) -> dict[str, Any]:
         # Status attributes for every point; priority attributes only for
         # writable points with a priorityArray (see _point_state_attributes).
-        self._attr_extra_state_attributes = _point_state_attributes(point)
-        self.async_write_ha_state()
+        return _point_state_attributes(point)
 
     def _apply_point_state(self, point: dict[str, Any]) -> None:
         raise NotImplementedError
@@ -390,8 +393,9 @@ class BacnetClientPointEntityBase(BacnetClientPointBase):
     """Primary point entity base: adds the COV subscription runtime."""
 
     # Keep the 16-slot priority array out of the recorder database; the
-    # attribute would otherwise be written on every state change.
-    _unrecorded_attributes = frozenset({"priority_array"})
+    # attribute would otherwise be written on every state change. How the
+    # point is updated is no history either.
+    _unrecorded_attributes = frozenset({"priority_array", "update_mode"})
 
     def __init__(
         self,
@@ -515,6 +519,17 @@ class BacnetClientPointEntityBase(BacnetClientPointBase):
         _LOGGER.debug(
             "Released %s at priority %s", self._point_key, int(priority)
         )
+
+    @property
+    def update_mode(self) -> str:
+        """cov, poll (the device declined COV) or none (not subscribed yet or
+        retrying)."""
+        if self._updates is not None and self._updates.in_poll_mode(self._point_key):
+            return "poll"
+        return "cov" if self._cov_registered else "none"
+
+    def _state_attributes(self, point: dict[str, Any]) -> dict[str, Any]:
+        return {**super()._state_attributes(point), "update_mode": self.update_mode}
 
     def _cov_covers_priority_properties(self) -> bool:
         return set(CLIENT_COV_PROPERTY_SUBSCRIPTIONS_COMMANDABLE) <= self._cov_property_active
@@ -748,6 +763,13 @@ class BacnetClientPointEntityBase(BacnetClientPointBase):
             await self._async_subscribe_cov()
         finally:
             self._sync_poll()
+            attributes = getattr(self, "_attr_extra_state_attributes", None) or {}
+            if (
+                self.platform is not None
+                and not self._removed
+                and attributes.get("update_mode") != self.update_mode
+            ):
+                self._handle_points_update()
 
     async def _async_subscribe_cov(self) -> None:
         point = self._get_point()

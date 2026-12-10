@@ -38,6 +38,7 @@ async def test_diagnostics_name_devices_by_instance_and_leave_out_addresses(monk
         _client_id="client_5",
         _point_key="bo_2",
         _cov_registered=True,
+        update_mode="cov",
         _cov_context=SimpleNamespace(issue_confirmed_notifications=True),
         _cov_property_active={"priorityArray"},
         _cov_retry_delay_seconds=10.0,
@@ -65,6 +66,7 @@ async def test_diagnostics_name_devices_by_instance_and_leave_out_addresses(monk
                     }
                 },
                 KEY_CLIENT_POINT_ENTITIES: {"switch.bacnet_doi_5_bo_2": entity},
+                "client_diag_cache": {"entry1": {"client_5": {"object_list_size": 42}}},
             }
         }
     )
@@ -84,6 +86,7 @@ async def test_diagnostics_name_devices_by_instance_and_leave_out_addresses(monk
     assert set(result["throttle"]) == {"client_5", "other_1"}
     assert result["throttle"]["client_5"]["sent"] == 7
     device = result["devices"]["client_5"]
+    assert device["object_list_size"] == 42
     assert device["declined_property_subscriptions"] == ["binary-output:priorityArray"]
     assert device["reader"] == {
         "rpm": True,
