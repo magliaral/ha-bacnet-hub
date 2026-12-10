@@ -12,6 +12,9 @@ import re
 from typing import Any
 
 from bacpypes3.basetypes import DeviceStatus, StatusFlags
+from bacpypes3.constructeddata import Any as AnyValue, Choice, Sequence
+from bacpypes3.json.util import atomic_encode, taglist_to_json_list
+from bacpypes3.primitivedata import Atomic, Null
 
 # Bit positions of a StatusFlags bit string (ASHRAE 135 clause 21) and the
 # kebab-case names bacpypes3 prints for them.
@@ -182,3 +185,42 @@ def ipv4_text(value: Any) -> str | None:
         return str(ipaddress.IPv4Address(bytes(int(part) for part in parts)))
     except ValueError:
         return None
+
+
+def json_value(value: Any) -> Any:
+    """A read property value as JSON data.
+
+    Atomic values are encoded by bacpypes3's JSON helpers (enumerations and
+    object identifiers as their names, bit strings as the names of the set
+    bits); Null becomes None, a choice (e.g. a priority array slot) its chosen
+    value, a sequence a mapping of its present elements, an array or list a
+    list.
+
+    bacpypes3's own sequence_to_json raises TypeError for arrays inside a
+    sequence and keeps the name of a choice's element, so the walk over
+    ``_elements`` (the element names bacpypes3's JSON helpers use as well)
+    stays here; tests/test_values.py pins that attribute.
+    """
+    if value is None or isinstance(value, Null):
+        return None
+    if isinstance(value, Atomic):
+        return atomic_encode(value)
+    if isinstance(value, Choice):
+        for attr in value._elements:
+            chosen = getattr(value, attr, None)
+            if chosen is not None:
+                return json_value(chosen)
+        return None
+    if isinstance(value, Sequence):
+        return {
+            attr: json_value(element)
+            for attr in value._elements
+            if (element := getattr(value, attr, None)) is not None
+        }
+    if isinstance(value, AnyValue):
+        return taglist_to_json_list(value.tagList)
+    if isinstance(value, (list, tuple)):
+        return [json_value(item) for item in value]
+    if isinstance(value, (bool, int, float, str)):
+        return value
+    return str(value)

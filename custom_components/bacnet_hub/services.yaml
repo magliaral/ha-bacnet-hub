@@ -18,13 +18,13 @@ release:
   fields:
     priority:
       name: Priorität
-      description: BACnet-Priorität (1-16), deren Slot freigegeben wird. Standard ist 8 (Manual Operator).
+      description: BACnet-Priorität (3-16), deren Slot freigegeben wird. Standard ist 8 (Manual Operator). Die Prioritäten 1 und 2 (Life Safety) stehen nicht zur Verfügung.
       required: false
       default: 8
       example: 8
       selector:
         number:
-          min: 1
+          min: 3
           max: 16
           mode: box
 
@@ -61,3 +61,99 @@ set_present_value:
 remove_missing_points:
   name: Fehlende Punkte entfernen
   description: Entfernt die Entities von Punkten, die ihr Controller nicht mehr in seiner Objektliste führt oder als unbekanntes Objekt gemeldet hat. Liefert die Anzahl und die entfernten Entity-IDs zurück.
+
+read_property:
+  name: Property lesen
+  description: Liest eine Property eines BACnet-Punkts oder eines beliebigen Objekts eines BACnet-Geräts und gibt ihren Wert zurück. Die Angabe von Gerät und Objekt ist Administratoren vorbehalten.
+  target:
+    entity:
+      integration: bacnet_hub
+  fields:
+    device:
+      name: Gerät
+      description: BACnet-Gerät, dessen Objekt gelesen wird, anstelle einer Punkt-Entität als Ziel.
+      required: false
+      selector:
+        device:
+          integration: bacnet_hub
+    object:
+      name: Objekt
+      description: Objekt des Geräts, z. B. analog-value,1.
+      required: false
+      example: analog-value,1
+      selector:
+        text:
+    property:
+      name: Property
+      description: Name der Property. Standard ist presentValue.
+      required: false
+      default: presentValue
+      example: priorityArray
+      selector:
+        text:
+    array_index:
+      name: Array-Index
+      description: Element einer Array-Property.
+      required: false
+      example: 8
+      selector:
+        number:
+          min: 0
+          max: 4294967295
+          mode: box
+
+write_property:
+  name: Property schreiben
+  description: Schreibt eine Property von BACnet-Punkten oder eines beliebigen Objekts eines BACnet-Geräts genau einmal. Die Angabe von Gerät und Objekt ist Administratoren vorbehalten.
+  target:
+    entity:
+      integration: bacnet_hub
+  fields:
+    device:
+      name: Gerät
+      description: BACnet-Gerät, dessen Objekt geschrieben wird, anstelle von Punkt-Entitäten als Ziel.
+      required: false
+      selector:
+        device:
+          integration: bacnet_hub
+    object:
+      name: Objekt
+      description: Objekt des Geräts, z. B. analog-value,1.
+      required: false
+      example: analog-value,1
+      selector:
+        text:
+    property:
+      name: Property
+      description: Name der Property. Standard ist presentValue.
+      required: false
+      default: presentValue
+      example: relinquishDefault
+      selector:
+        text:
+    array_index:
+      name: Array-Index
+      description: Element einer Array-Property.
+      required: false
+      selector:
+        number:
+          min: 0
+          max: 4294967295
+          mode: box
+    value:
+      name: Wert
+      description: Wert im Datentyp der Property. Leer (null) mit einer Priorität gibt diese Priorität frei.
+      required: true
+      example: 21.5
+      selector:
+        object:
+    priority:
+      name: Priorität
+      description: BACnet-Priorität (3-16) für kommandierbare Properties. Ohne Angabe verwendet das Gerät seine tiefste Priorität 16.
+      required: false
+      example: 8
+      selector:
+        number:
+          min: 3
+          max: 16
+          mode: box

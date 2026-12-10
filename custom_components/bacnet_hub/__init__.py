@@ -7,15 +7,19 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List
 
+import voluptuous as vol
+
 from homeassistant.components import frontend
 from homeassistant.components.http import StaticPathConfig
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
 from homeassistant.core import HomeAssistant, ServiceCall, callback
 from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.loader import async_get_integration
 
 from .helpers.bacnet import prefix_to_netmask as _prefix_to_netmask
@@ -969,7 +973,14 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
         _LOGGER.info("Service reload for entry %s", entry_id)
         await hass.config_entries.async_reload(entry_id)
 
-    hass.services.async_register(DOMAIN, "reload", _svc_reload)
+    # Restarts the whole hub, so it is for administrators only.
+    async_register_admin_service(
+        hass,
+        DOMAIN,
+        "reload",
+        _svc_reload,
+        schema=vol.Schema({vol.Optional("entry_id"): cv.string}, extra=vol.ALLOW_EXTRA),
+    )
     async_setup_services(hass)
 
 

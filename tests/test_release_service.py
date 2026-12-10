@@ -35,7 +35,8 @@ def test_release_schema_defaults_priority() -> None:
     assert data[ATTR_PRIORITY] == DEFAULT_RELEASE_PRIORITY == 8
 
 
-@pytest.mark.parametrize("priority", [0, 17, "abc"])
+# 1 and 2 are the life-safety priorities.
+@pytest.mark.parametrize("priority", [0, 1, 2, 17, "abc"])
 def test_release_schema_rejects_invalid_priority(priority: Any) -> None:
     with pytest.raises(vol.Invalid):
         SERVICE_RELEASE_SCHEMA(
@@ -203,17 +204,25 @@ async def test_extract_targets_uses_target_selection(monkeypatch) -> None:
     def _extract(hass: Any, selection: Any) -> SimpleNamespace:
         calls.append(selection)
         return SimpleNamespace(
-            referenced={"number.a"}, indirectly_referenced={"switch.b"}
+            referenced={"number.a"}, indirectly_referenced={"switch.b", "sensor.b_connection"}
         )
 
     helper = SimpleNamespace(
         TargetSelection=_Selection, async_extract_referenced_entity_ids=_extract
     )
     monkeypatch.setattr(services_module, "target_helper", helper)
-    call = SimpleNamespace(data={"entity_id": ["number.a"], "device_id": "dev1"})
+    # Called by an automation: no user, no permission check.
+    call = SimpleNamespace(
+        data={"entity_id": ["number.a"], "device_id": "dev1"},
+        context=SimpleNamespace(user_id=None),
+    )
 
-    result = await _async_extract_target_entity_ids(_fake_hass(), call)
+    hass = _fake_hass()
+    hass.data[DOMAIN] = {KEY_CLIENT_POINT_ENTITIES: {"number.a": object(), "switch.b": object()}}
+    result = await _async_extract_target_entity_ids(hass, call)
 
+    # Named entities are kept (and fail later if they are no points); of a
+    # targeted device only the points.
     assert result == {"number.a", "switch.b"}
     assert len(calls) == 1
     assert type(calls[0]) is _Selection

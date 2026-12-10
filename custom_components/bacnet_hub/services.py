@@ -1,21 +1,48 @@
-"""Services on imported BACnet points (release, out of service, writes)."""
+"""Services on imported BACnet points and objects (release, out of service,
+reading and writing properties)."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
+from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
 import voluptuous as vol
+from bacpypes3.apdu import ErrorRejectAbortNack
+from bacpypes3.basetypes import PropertyIdentifier
+from bacpypes3.pdu import Address
+from bacpypes3.primitivedata import Null, ObjectIdentifier
 
+from homeassistant.auth.models import User
+from homeassistant.auth.permissions.const import POLICY_CONTROL, POLICY_READ
 from homeassistant.core import HomeAssistant, ServiceCall, ServiceResponse, SupportsResponse
-from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.exceptions import (
+    HomeAssistantError,
+    ServiceValidationError,
+    Unauthorized,
+    UnknownUser,
+)
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import target as target_helper
+from homeassistant.helpers.service import async_register_admin_service
 
-from .client_runtime import _point_platform, _point_unique_id
-from .const import DOMAIN, KEY_CLIENT_POINT_ENTITIES, POINT_MISSING_KEY
+from .client_runtime import (
+    _WRITE_NOT_ENCODABLE,
+    _client_instance_for,
+    _client_points_get,
+    _device_failure,
+    _point_platform,
+    _point_unique_id,
+    _property_target,
+    _write_property,
+)
+from .const import DOMAIN, KEY_CLIENT_POINT_ENTITIES, POINT_MISSING_KEY, client_display_name
+from .protocol.errors import FailureKind, classify
+from .protocol.throttle import PeerSilentError, RequestClass, RequestDropped, request_class
+from .protocol.values import json_value
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -23,12 +50,13 @@ SERVICE_RELEASE = "release"
 ATTR_PRIORITY = "priority"
 # 8 = "Manual Operator" per the BACnet priority table.
 DEFAULT_RELEASE_PRIORITY = 8
+# Priorities 1 and 2 belong to life safety (manual and automatic) in the
+# BACnet priority table: the services neither write nor release them, so
+# Home Assistant cannot override a fire or smoke control command.
+MIN_SERVICE_PRIORITY = 3
+_PRIORITY = vol.All(vol.Coerce(int), vol.Range(min=MIN_SERVICE_PRIORITY, max=16))
 SERVICE_RELEASE_SCHEMA = cv.make_entity_service_schema(
-    {
-        vol.Optional(ATTR_PRIORITY, default=DEFAULT_RELEASE_PRIORITY): vol.All(
-            vol.Coerce(int), vol.Range(min=1, max=16)
-        )
-    }
+    {vol.Optional(ATTR_PRIORITY, default=DEFAULT_RELEASE_PRIORITY): _PRIORITY}
 )
 SERVICE_SET_OUT_OF_SERVICE = "set_out_of_service"
 ATTR_OUT_OF_SERVICE = "out_of_service"
@@ -44,13 +72,94 @@ SERVICE_SET_PRESENT_VALUE_SCHEMA = cv.make_entity_service_schema(
     {vol.Required(ATTR_VALUE): vol.Any(bool, int, float, str)}
 )
 
+SERVICE_READ_PROPERTY = "read_property"
+SERVICE_WRITE_PROPERTY = "write_property"
+ATTR_DEVICE = "device"
+ATTR_OBJECT = "object"
+ATTR_PROPERTY = "property"
+ATTR_ARRAY_INDEX = "array_index"
+_TARGET_FIELDS = tuple(str(key) for key in cv.ENTITY_SERVICE_FIELDS)
 
-async def _async_extract_target_entity_ids(hass: HomeAssistant, call: ServiceCall) -> set[str]:
-    """Resolve a service call's entity/device/area/label targets to entity ids."""
+
+def _points_or_device_object(data: dict[str, Any]) -> dict[str, Any]:
+    """Target point entities, or one object of a device - not both."""
+    has_targets = any(data.get(key) for key in _TARGET_FIELDS)
+    if ATTR_DEVICE in data or ATTR_OBJECT in data:
+        if has_targets:
+            raise vol.Invalid("give target entities or a device with an object, not both")
+        if not data.get(ATTR_DEVICE) or not data.get(ATTR_OBJECT):
+            raise vol.Invalid("a device and an object belong together")
+    elif not has_targets:
+        raise vol.Invalid("give target entities, or a device with an object")
+    return data
+
+
+_PROPERTY_FIELDS = {
+    # The frontend stores data here, as for entity services.
+    vol.Remove("metadata"): dict,
+    **cv.ENTITY_SERVICE_FIELDS,
+    vol.Optional(ATTR_DEVICE): cv.string,
+    vol.Optional(ATTR_OBJECT): cv.string,
+    vol.Optional(ATTR_PROPERTY, default="presentValue"): cv.string,
+    vol.Optional(ATTR_ARRAY_INDEX): vol.All(vol.Coerce(int), vol.Range(min=0)),
+}
+SERVICE_READ_PROPERTY_SCHEMA = vol.All(vol.Schema(_PROPERTY_FIELDS), _points_or_device_object)
+# bacpypes3 casts the value to the property's datatype; None writes Null.
+SERVICE_WRITE_PROPERTY_SCHEMA = vol.All(
+    vol.Schema(
+        {
+            **_PROPERTY_FIELDS,
+            vol.Required(ATTR_VALUE): vol.Any(None, bool, int, float, str),
+            vol.Optional(ATTR_PRIORITY): _PRIORITY,
+        }
+    ),
+    _points_or_device_object,
+)
+
+
+async def _async_call_user(hass: HomeAssistant, call: ServiceCall) -> User | None:
+    """The user behind the call; None for automations, scripts and the system."""
+    if call.context.user_id is None:
+        return None
+    user = await hass.auth.async_get_user(call.context.user_id)
+    if user is None:
+        raise UnknownUser(context=call.context)
+    return user
+
+
+async def _async_require_admin(hass: HomeAssistant, call: ServiceCall) -> None:
+    """Addressing any object of a device is for administrators only."""
+    user = await _async_call_user(hass, call)
+    if user is not None and not user.is_admin:
+        raise Unauthorized(context=call.context)
+
+
+async def _async_extract_target_entity_ids(
+    hass: HomeAssistant, call: ServiceCall, permission: str = POLICY_CONTROL
+) -> set[str]:
+    """Resolve a service call's entity/device/area/label targets to entity ids.
+
+    A targeted device, area or label stands for its BACnet points; its
+    other entities (diagnostics, other integrations) are left out.
+
+    As for Home Assistant's own entity services: a user may only use
+    entities they have the permission for; naming another entity fails the
+    call, other entities of a targeted device, area or label are left out.
+    """
     selected = target_helper.async_extract_referenced_entity_ids(
         hass, target_helper.TargetSelection(call.data)
     )
-    return set(selected.referenced) | set(selected.indirectly_referenced)
+    points = hass.data.get(DOMAIN, {}).get(KEY_CLIENT_POINT_ENTITIES, {})
+    indirect = {entity_id for entity_id in selected.indirectly_referenced if entity_id in points}
+    user = await _async_call_user(hass, call)
+    if user is None:
+        return set(selected.referenced) | indirect
+    for entity_id in selected.referenced:
+        if not user.permissions.check_entity(entity_id, permission):
+            raise Unauthorized(context=call.context, entity_id=entity_id, permission=permission)
+    return set(selected.referenced) | {
+        entity_id for entity_id in indirect if user.permissions.check_entity(entity_id, permission)
+    }
 
 
 async def _async_call_point_targets(
@@ -207,6 +316,159 @@ async def _async_set_present_value_targets(
     )
 
 
+@dataclass(frozen=True)
+class _PropertyTarget:
+    """One object of a device the read_property/write_property services use."""
+
+    app: Any
+    address: str
+    objid: Any
+    # The imported point of the object, re-read after a write.
+    entity: Any | None = None
+
+
+def _entity_target(entity: Any) -> _PropertyTarget:
+    point = entity._get_point()
+    if not point:
+        raise HomeAssistantError(f"{entity.entity_id}: point payload unavailable")
+    app, address, object_type, object_instance = entity._resolve_write_target(point)
+    return _PropertyTarget(app, address, f"{object_type},{object_instance}", entity)
+
+
+def _client_address(hass: HomeAssistant, entry_id: str, client_id: str, instance: int) -> str | None:
+    """Address of a device: from its imported points, else its last I-Am."""
+    for point in _client_points_get(hass, entry_id, client_id).values():
+        address = str((point or {}).get("client_address") or "").strip()
+        if address:
+            return address
+    address = hass.data.get(DOMAIN, {}).get("client_iam_cache", {}).get(entry_id, {}).get(str(instance))
+    return str(address or "").strip() or None
+
+
+def _point_entity_for(hass: HomeAssistant, entry_id: str, client_id: str, objid: Any) -> Any | None:
+    try:
+        wanted = ObjectIdentifier(objid)
+    except (TypeError, ValueError):
+        return None
+    for entity in hass.data.get(DOMAIN, {}).get(KEY_CLIENT_POINT_ENTITIES, {}).values():
+        if getattr(entity, "_entry_id", None) != entry_id or getattr(entity, "_client_id", None) != client_id:
+            continue
+        point = entity._get_point()
+        try:
+            if ObjectIdentifier((point.get("object_type"), int(point.get("object_instance")))) == wanted:
+                return entity
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+async def _async_device_target(hass: HomeAssistant, data: dict[str, Any]) -> _PropertyTarget:
+    """The object of a device (bacnet_hub client device) the call names."""
+    device = dr.async_get(hass).async_get(data[ATTR_DEVICE])
+    servers = hass.data.get(DOMAIN, {}).get("servers", {})
+    client_id = entry_id = None
+    if device is not None:
+        client_id = next(
+            (ident for domain, ident in device.identifiers if domain == DOMAIN and ident.startswith("client_")),
+            None,
+        )
+        entry_id = next((eid for eid in device.config_entries if eid in servers), None)
+    if client_id is None or entry_id is None:
+        raise ServiceValidationError(f"{data[ATTR_DEVICE]}: not a BACnet device of the hub")
+    instance = _client_instance_for({}, client_id)
+    name = (device.name_by_user or device.name) if device else None
+    label = str(name or client_display_name(instance))
+    app = getattr(servers[entry_id], "app", None)
+    address = _client_address(hass, entry_id, client_id, instance)
+    if app is None or not address:
+        raise HomeAssistantError(f"{label}: the device is not reachable through the hub yet")
+    try:
+        objid = await app.parse_object_identifier(
+            data[ATTR_OBJECT], vendor_info=await app.get_vendor_info(device_address=Address(address))
+        )
+    except (KeyError, TypeError, ValueError) as err:
+        raise ServiceValidationError(f"{label}: {data[ATTR_OBJECT]!r} is no BACnet object") from err
+    return _PropertyTarget(app, address, objid, _point_entity_for(hass, entry_id, client_id, objid))
+
+
+async def _async_property_reference(target: _PropertyTarget, data: dict[str, Any]) -> tuple[Any, int | None]:
+    """Property identifier and array index the call names, in the device's
+    vendor context (proprietary properties by number)."""
+    try:
+        reference = await target.app.parse_property_reference(
+            data[ATTR_PROPERTY],
+            vendor_info=await target.app.get_vendor_info(device_address=Address(target.address)),
+        )
+    except (KeyError, TypeError, ValueError) as err:
+        raise ServiceValidationError(f"{data[ATTR_PROPERTY]!r} is no BACnet property") from err
+    array_index = data.get(ATTR_ARRAY_INDEX)
+    if reference.propertyArrayIndex is not None:
+        if array_index is not None:
+            raise ServiceValidationError("give the array index either in the property or as array_index")
+        array_index = int(reference.propertyArrayIndex)
+    return reference.propertyIdentifier, array_index
+
+
+async def _async_read_property(target: _PropertyTarget, data: dict[str, Any]) -> Any:
+    """Read one property right away and return it as JSON data."""
+    prop, array_index = await _async_property_reference(target, data)
+    name = _property_target(target.objid, prop, array_index)
+    try:
+        with request_class(RequestClass.INTERACTIVE):
+            value = await target.app.read_property(target.address, target.objid, prop, array_index)
+    except (PeerSilentError, RequestDropped) as err:
+        raise _device_failure("read_no_answer", target=name) from err
+    except (ErrorRejectAbortNack, TimeoutError) as err:
+        if classify(err) is FailureKind.NO_ANSWER:
+            raise _device_failure("read_no_answer", target=name) from err
+        raise _device_failure("read_rejected", target=name, reason=str(err)) from err
+    except (ValueError, TypeError, IndexError) as err:
+        # bacpypes3 decodes the answer with the property's datatype; its
+        # message may quote the value, so it stays on debug level.
+        _LOGGER.debug("Decoding the read of %s failed: %s", name, err)
+        raise _device_failure(
+            "read_not_decodable", target=name, reason="not of the property's datatype"
+        ) from err
+    # bacpypes3 returns these texts (plain str, not a CharacterString) when
+    # it knows no datatype to decode the answer with.
+    if type(value) is str and value in _WRITE_NOT_ENCODABLE:
+        raise _device_failure("read_not_decodable", target=name, reason=value)
+    return json_value(value)
+
+
+async def _async_write_property(target: _PropertyTarget, data: dict[str, Any]) -> None:
+    """Write one property with exactly one WriteProperty, then re-read the
+    imported point of the object."""
+    prop, array_index = await _async_property_reference(target, data)
+    if prop == PropertyIdentifier.priorityArray:
+        # Read-only per BACnet; a device that took it anyway would open the
+        # life-safety slots 1 and 2 to the service.
+        raise ServiceValidationError(
+            "priorityArray cannot be written; write presentValue with a priority instead"
+        )
+    value = data[ATTR_VALUE]
+    await _write_property(
+        target.app,
+        target.address,
+        target.objid,
+        prop,
+        Null(()) if value is None else value,
+        priority=data.get(ATTR_PRIORITY),
+        array_index=array_index,
+    )
+    _LOGGER.debug("Wrote %s", _property_target(target.objid, prop, array_index))
+    if target.entity is not None:
+        target.entity.schedule_readback()
+
+
+async def _async_point_entities(hass: HomeAssistant, entity_ids: set[str]) -> list[Any]:
+    entities: dict = hass.data.get(DOMAIN, {}).get(KEY_CLIENT_POINT_ENTITIES, {})
+    missing = sorted(entity_id for entity_id in entity_ids if entity_id not in entities)
+    if missing:
+        raise ServiceValidationError(f"{', '.join(missing)}: not a loaded BACnet Hub point")
+    return [entities[entity_id] for entity_id in sorted(entity_ids)]
+
+
 def async_setup_services(hass: HomeAssistant) -> None:
     """Register the point services."""
 
@@ -246,9 +508,51 @@ def async_setup_services(hass: HomeAssistant) -> None:
         _LOGGER.info("Removed %d missing BACnet points: %s", len(removed), removed)
         return {"removed": len(removed), "entity_ids": removed}
 
-    hass.services.async_register(
+    # Deletes entities of any device, so it is for administrators only.
+    async_register_admin_service(
+        hass,
         DOMAIN,
         SERVICE_REMOVE_MISSING_POINTS,
         _svc_remove_missing_points,
+        schema=vol.Schema({}, extra=vol.ALLOW_EXTRA),
         supports_response=SupportsResponse.OPTIONAL,
+    )
+
+    async def _svc_read_property(call: ServiceCall) -> ServiceResponse:
+        if call.data.get(ATTR_OBJECT):
+            await _async_require_admin(hass, call)
+            target = await _async_device_target(hass, call.data)
+        else:
+            entity_ids = await _async_extract_target_entity_ids(hass, call, POLICY_READ)
+            entities = await _async_point_entities(hass, entity_ids)
+            if len(entities) != 1:
+                raise ServiceValidationError("read_property reads one point at a time")
+            target = _entity_target(entities[0])
+        return {"value": await _async_read_property(target, call.data)}
+
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_READ_PROPERTY,
+        _svc_read_property,
+        schema=SERVICE_READ_PROPERTY_SCHEMA,
+        supports_response=SupportsResponse.ONLY,
+    )
+
+    async def _svc_write_property(call: ServiceCall) -> None:
+        if call.data.get(ATTR_OBJECT):
+            await _async_require_admin(hass, call)
+            await _async_write_property(await _async_device_target(hass, call.data), call.data)
+            return
+        entity_ids = await _async_extract_target_entity_ids(hass, call)
+
+        async def _write(entity: Any) -> None:
+            await _async_write_property(_entity_target(entity), call.data)
+
+        await _async_call_point_targets(hass, entity_ids, _write)
+
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_WRITE_PROPERTY,
+        _svc_write_property,
+        schema=SERVICE_WRITE_PROPERTY_SCHEMA,
     )

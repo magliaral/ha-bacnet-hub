@@ -2,11 +2,28 @@
 
 from __future__ import annotations
 
-from bacpypes3.basetypes import DeviceStatus, PriorityValue, StatusFlags
-from bacpypes3.primitivedata import OctetString
+from bacpypes3.basetypes import (
+    BinaryPV,
+    DeviceStatus,
+    ObjectPropertyReference,
+    PriorityArray,
+    PriorityValue,
+    StatusFlags,
+)
+from bacpypes3.constructeddata import Any as AnyValue
+from bacpypes3.constructeddata import Choice, Sequence
+from bacpypes3.primitivedata import (
+    CharacterString,
+    Null,
+    ObjectIdentifier,
+    OctetString,
+    Real,
+    Unsigned,
+)
 
 from custom_components.bacnet_hub.protocol.values import (
     ipv4_text,
+    json_value,
     mac_colon_text,
     mac_from_ip_port,
     mac_hex,
@@ -91,3 +108,36 @@ def test_addresses() -> None:
     assert mac_hex("12:34") is None
     assert mac_colon_text("C0A80102BAC0") == "C0:A8:01:02:BA:C0"
     assert mac_colon_text(None) is None
+
+
+def test_read_values_as_json_data() -> None:
+    assert json_value(None) is None
+    assert json_value(Null(())) is None
+    assert json_value(Real(21.5)) == 21.5
+    assert json_value(Unsigned(3)) == 3
+    assert json_value(CharacterString("Aus")) == "Aus"
+    assert json_value(BinaryPV("active")) == "active"
+    assert json_value(StatusFlags([0, 1, 0, 0])) == ["fault"]
+    assert json_value(ObjectIdentifier("analog-value,1")) == "analog-value,1"
+    slots = [PriorityValue(null=())] * 16
+    slots[7] = PriorityValue(real=21.5)
+    assert json_value(PriorityArray(slots)) == [None] * 7 + [21.5] + [None] * 8
+    reference = ObjectPropertyReference(
+        objectIdentifier=ObjectIdentifier("analog-value,1"), propertyIdentifier="presentValue"
+    )
+    assert json_value(reference) == {
+        "objectIdentifier": "analog-value,1",
+        "propertyIdentifier": "present-value",
+    }
+    assert json_value(AnyValue(Real(1.5))) == [{"real": "3fc00000"}]
+
+
+def test_sequences_and_choices_name_their_elements() -> None:
+    # json_value walks _elements, as bacpypes3's own JSON helpers do.
+    assert issubclass(Choice, Sequence)
+    assert list(PriorityValue._elements)[:2] == ["null", "real"]
+    assert list(ObjectPropertyReference._elements) == [
+        "objectIdentifier",
+        "propertyIdentifier",
+        "propertyArrayIndex",
+    ]

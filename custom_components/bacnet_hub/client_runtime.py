@@ -752,20 +752,78 @@ _WRITE_NOT_ENCODABLE = ("-no object class-", "-no property type-")
 # English messages of the "exceptions" translations (kept equal to en.json by
 # a test). str() of an error without a message needs a running Home
 # Assistant; the frontend shows the translation either way.
-_WRITE_FAILURE_MESSAGES = {
+_DEVICE_FAILURE_MESSAGES = {
     "write_rejected": "{target}: the device rejected the write ({reason})",
     "write_no_answer": "{target}: the device did not answer the write",
     "write_not_encodable": "{target}: the value cannot be encoded for this object ({reason})",
+    "read_rejected": "{target}: the device rejected the read ({reason})",
+    "read_no_answer": "{target}: the device did not answer the read",
+    "read_not_decodable": "{target}: the answer cannot be decoded ({reason})",
 }
 
 
-def _write_failure(key: str, **placeholders: str) -> HomeAssistantError:
+def _device_failure(key: str, **placeholders: str) -> HomeAssistantError:
     return HomeAssistantError(
-        _WRITE_FAILURE_MESSAGES[key].format(**placeholders),
+        _DEVICE_FAILURE_MESSAGES[key].format(**placeholders),
         translation_domain=DOMAIN,
         translation_key=key,
         translation_placeholders=placeholders,
     )
+
+
+def _property_target(objid: Any, prop: Any, array_index: int | None = None) -> str:
+    """Object, property and index as messages name them, e.g.
+    analog-value,1 priorityArray[8]."""
+    index = "" if array_index is None else f"[{int(array_index)}]"
+    return f"{objid} {prop}{index}"
+
+
+async def _write_property(
+    app: Any,
+    address: str,
+    objid: Any,
+    prop: Any,
+    value: Any,
+    *,
+    priority: int | None = None,
+    array_index: int | None = None,
+) -> None:
+    """Write one property with exactly one WriteProperty.
+
+    The hub never repeats a write, not even after a timeout: the device may
+    have executed it. Retransmissions of the same request within one
+    transaction are bacpypes3's own (APDU retries), and the hub waits for
+    the transaction to end before it reports a missing answer; a write is
+    sent even while the device counts as silent. Failures are raised as
+    HomeAssistantError.
+    """
+    target = _property_target(objid, prop, array_index)
+    try:
+        result = await app.write_property(
+            address, objid, prop, value, array_index=array_index, priority=priority
+        )
+    except (ErrorRejectAbortNack, TimeoutError) as err:
+        if classify(err) is FailureKind.NO_ANSWER:
+            failure = _device_failure("write_no_answer", target=target)
+        else:
+            failure = _device_failure("write_rejected", target=target, reason=str(err))
+        _LOGGER.warning("BACnet write failed: %s", failure)
+        _LOGGER.debug("Failed write of %s went to %s", target, address)
+        raise failure from err
+    except (ValueError, TypeError) as err:
+        # bacpypes3 casts the value to the property's datatype before sending;
+        # its message quotes the value, so it stays on debug level and out of
+        # the error, which automations and scripts log.
+        failure = _device_failure(
+            "write_not_encodable", target=target, reason="not of the property's datatype"
+        )
+        _LOGGER.warning("BACnet write failed: %s", failure)
+        _LOGGER.debug("Encoding the write of %s failed: %s", target, err)
+        raise failure from err
+    if isinstance(result, str) and result in _WRITE_NOT_ENCODABLE:
+        failure = _device_failure("write_not_encodable", target=target, reason=result)
+        _LOGGER.warning("BACnet write failed: %s", failure)
+        raise failure
 
 
 async def _write_client_point_property(
@@ -778,41 +836,10 @@ async def _write_client_point_property(
     *,
     priority: int | None = None,
 ) -> None:
-    """Write one property of a client point with exactly one WriteProperty.
-
-    The hub never repeats a write, not even after a timeout: the device may
-    have executed it. Retransmissions of the same request within one
-    transaction are bacpypes3's own (APDU retries), and the hub waits for
-    the transaction to end before it reports a missing answer; a write is
-    sent even while the device counts as silent. Failures are raised as
-    HomeAssistantError.
-    """
-    objid = f"{object_type},{int(object_instance)}"
-    target = f"{objid} {prop}"
-    try:
-        result = await app.write_property(address, objid, prop, value, priority=priority)
-    except (ErrorRejectAbortNack, TimeoutError) as err:
-        if classify(err) is FailureKind.NO_ANSWER:
-            failure = _write_failure("write_no_answer", target=target)
-        else:
-            failure = _write_failure("write_rejected", target=target, reason=str(err))
-        _LOGGER.warning("BACnet write failed: %s", failure)
-        _LOGGER.debug("Failed write of %s went to %s", target, address)
-        raise failure from err
-    except (ValueError, TypeError) as err:
-        # bacpypes3 casts the value to the property's datatype before sending;
-        # its message quotes the value, so it stays on debug level and out of
-        # the error, which automations and scripts log.
-        failure = _write_failure(
-            "write_not_encodable", target=target, reason="not of the property's datatype"
-        )
-        _LOGGER.warning("BACnet write failed: %s", failure)
-        _LOGGER.debug("Encoding the write of %s failed: %s", target, err)
-        raise failure from err
-    if isinstance(result, str) and result in _WRITE_NOT_ENCODABLE:
-        failure = _write_failure("write_not_encodable", target=target, reason=result)
-        _LOGGER.warning("BACnet write failed: %s", failure)
-        raise failure
+    """Write one property of a client point (see _write_property)."""
+    await _write_property(
+        app, address, f"{object_type},{int(object_instance)}", prop, value, priority=priority
+    )
 
 
 async def _write_client_point_present_value(

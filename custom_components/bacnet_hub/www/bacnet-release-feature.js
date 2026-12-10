@@ -9,6 +9,8 @@
  */
 
 const DEFAULT_PRIORITY = 8;
+// The release service keeps out of the life-safety priorities 1 and 2.
+const MIN_PRIORITY = 3;
 
 /*
  * Custom features register plain strings, so HA's translation JSONs do not
@@ -55,8 +57,10 @@ class BacnetReleaseFeature extends HTMLElement {
 
   setConfig(config) {
     const priority = Number((config || {}).priority ?? DEFAULT_PRIORITY);
-    if (!Number.isInteger(priority) || priority < 1 || priority > 16) {
-      throw new Error("bacnet-release-feature: priority must be an integer from 1 to 16");
+    if (!Number.isInteger(priority) || priority < MIN_PRIORITY || priority > 16) {
+      throw new Error(
+        `bacnet-release-feature: priority must be an integer from ${MIN_PRIORITY} to 16`
+      );
     }
     this._config = { ...config, priority };
     this._render();

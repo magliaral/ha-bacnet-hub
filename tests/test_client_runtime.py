@@ -679,12 +679,12 @@ def test_write_failure_messages_match_the_english_translations() -> None:
     import json
     from pathlib import Path
 
-    from custom_components.bacnet_hub.client_runtime import _WRITE_FAILURE_MESSAGES
+    from custom_components.bacnet_hub.client_runtime import _DEVICE_FAILURE_MESSAGES
 
     base = Path(__file__).resolve().parent.parent / "custom_components" / "bacnet_hub"
     for name in ("strings.json", "translations/en.json"):
         exceptions = json.loads((base / name).read_text(encoding="utf-8"))["exceptions"]
-        assert {key: value["message"] for key, value in exceptions.items()} == _WRITE_FAILURE_MESSAGES
+        assert {key: value["message"] for key, value in exceptions.items()} == _DEVICE_FAILURE_MESSAGES
 
 
 async def test_discovery_sends_one_native_who_is_and_skips_the_hub() -> None:

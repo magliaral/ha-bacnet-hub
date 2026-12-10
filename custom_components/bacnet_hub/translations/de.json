@@ -64,7 +64,7 @@
       "fields": {
         "priority": {
           "name": "Priorität",
-          "description": "BACnet-Priorität (1-16), deren Slot freigegeben wird. Standard ist 8 (Manual Operator)."
+          "description": "BACnet-Priorität (3-16), deren Slot freigegeben wird. Standard ist 8 (Manual Operator). Die Prioritäten 1 und 2 (Life Safety) stehen nicht zur Verfügung."
         }
       }
     },
@@ -91,6 +91,58 @@
     "remove_missing_points": {
       "name": "Fehlende Punkte entfernen",
       "description": "Entfernt die Entities von Punkten, die ihr Controller nicht mehr in seiner Objektliste führt oder als unbekanntes Objekt gemeldet hat. Liefert die Anzahl und die entfernten Entity-IDs zurück."
+    },
+    "read_property": {
+      "name": "Property lesen",
+      "description": "Liest eine Property eines BACnet-Punkts oder eines beliebigen Objekts eines BACnet-Geräts und gibt ihren Wert zurück. Die Angabe von Gerät und Objekt ist Administratoren vorbehalten.",
+      "fields": {
+        "device": {
+          "name": "Gerät",
+          "description": "BACnet-Gerät, dessen Objekt gelesen wird, anstelle einer Punkt-Entität als Ziel."
+        },
+        "object": {
+          "name": "Objekt",
+          "description": "Objekt des Geräts, z. B. analog-value,1 oder multi-state-output:3."
+        },
+        "property": {
+          "name": "Property",
+          "description": "Name der Property, z. B. presentValue, relinquishDefault oder priorityArray[8]. Standard ist presentValue."
+        },
+        "array_index": {
+          "name": "Array-Index",
+          "description": "Element einer Array-Property, z. B. 8 für Slot 8 des Priority Arrays. 0 liest die Länge des Arrays."
+        }
+      }
+    },
+    "write_property": {
+      "name": "Property schreiben",
+      "description": "Schreibt eine Property von BACnet-Punkten oder eines beliebigen Objekts eines BACnet-Geräts genau einmal. Die Angabe von Gerät und Objekt ist Administratoren vorbehalten.",
+      "fields": {
+        "device": {
+          "name": "Gerät",
+          "description": "BACnet-Gerät, dessen Objekt geschrieben wird, anstelle von Punkt-Entitäten als Ziel."
+        },
+        "object": {
+          "name": "Objekt",
+          "description": "Objekt des Geräts, z. B. analog-value,1 oder multi-state-output:3."
+        },
+        "property": {
+          "name": "Property",
+          "description": "Name der Property, z. B. presentValue oder relinquishDefault. Standard ist presentValue. Das Priority Array ist nicht schreibbar."
+        },
+        "array_index": {
+          "name": "Array-Index",
+          "description": "Zu schreibendes Element einer Array-Property."
+        },
+        "value": {
+          "name": "Wert",
+          "description": "Wert im Datentyp der Property: eine Zahl, true/false, ein Zustand wie active oder ein Text. Leer (null) mit einer Priorität gibt diese Priorität frei."
+        },
+        "priority": {
+          "name": "Priorität",
+          "description": "BACnet-Priorität (3-16) für kommandierbare Properties. Ohne Angabe verwendet das Gerät seine tiefste Priorität 16. Die Prioritäten 1 und 2 (Life Safety) stehen nicht zur Verfügung."
+        }
+      }
     }
   },
   "exceptions": {
@@ -102,6 +154,15 @@
     },
     "write_not_encodable": {
       "message": "{target}: Der Wert lässt sich für dieses Objekt nicht kodieren ({reason})"
+    },
+    "read_rejected": {
+      "message": "{target}: Das Gerät hat das Lesen abgelehnt ({reason})"
+    },
+    "read_no_answer": {
+      "message": "{target}: Das Gerät hat auf das Lesen nicht geantwortet"
+    },
+    "read_not_decodable": {
+      "message": "{target}: Die Antwort lässt sich nicht dekodieren ({reason})"
     }
   },
   "entity": {

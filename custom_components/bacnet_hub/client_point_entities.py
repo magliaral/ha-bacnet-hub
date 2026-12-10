@@ -258,7 +258,15 @@ class BacnetClientPointBase:
 
         if optimistic:
             self._update_present_value_cache(value)
+        self._start_readback(app, address, object_type, int(object_instance))
 
+    def schedule_readback(self) -> None:
+        """Re-read presentValue (and the priority properties of a commandable
+        point) shortly after a write of the write_property service."""
+        app, address, object_type, object_instance = self._resolve_write_target(self._get_point())
+        self._start_readback(app, address, object_type, object_instance)
+
+    def _start_readback(self, app: Any, address: str, object_type: str, object_instance: int) -> None:
         if self._readback_task is not None and not self._readback_task.done():
             self._readback_task.cancel()
         self._readback_task = create_logged_task(
