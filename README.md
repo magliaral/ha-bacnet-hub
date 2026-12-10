@@ -142,6 +142,24 @@ rest follows with the next attempt.
 
 Outputs are commandable when the object has a `priorityArray`.
 
+### Units
+
+Points take their unit and device class from the object's BACnet
+engineering unit, for about 100 common units: temperatures, relative
+humidity (`percent-relative-humidity` becomes a humidity sensor), electrical
+values, energy, pressure, flow, volume, mass, speed, distance, time, light,
+sound, conductivity and data rates. Units Home Assistant does not know keep
+their BACnet name; `no-units` shows no unit.
+
+Read-only energy and volume sensors are meter readings with the state class
+`total_increasing` (Home Assistant takes a drop as a meter reset), so energy
+points can be used in the energy dashboard. Other numeric sensors, mass
+included (scales and silo levels go down), are `measurement`; `number`
+entities have no state class.
+
+When an update changes the unit or state class of a sensor, Home Assistant
+asks once for a fix under *Developer tools → Statistics*.
+
 ### Live updates
 
 The hub subscribes to change-of-value (COV) notifications for every imported
@@ -187,6 +205,18 @@ at once instead of waiting 12 s each, until any packet from the device
 arrives, for example its `I-Am`. Writes, releases and out-of-service changes
 are always sent.
 
+Every device with imported points has a diagnostic **Connection** entity
+(`binary_sensor.bacnet_doi_<instance>_connection`). It turns off once the
+device has left two requests unanswered and sent nothing for a minute since
+the first of them; while it is off, its `last_contact` attribute shows when
+the hub last heard from the device. The hub checks this once a minute; the
+entity turns on again once the device has sent anything. A device that stays
+unreachable for more than 15 minutes also gets a repair issue under
+*Settings → Repairs*, which goes away when the device answers again.
+
+Two more diagnostic sensors per device, disabled by default, count its
+points updated by COV and its polled points.
+
 ### Point status attributes
 
 Every imported point carries the status flags of its object in the
@@ -209,7 +239,12 @@ status_flags:
 
 In templates, read a flag with
 `{{ state_attr('sensor.bacnet_doi_1031010_ai_0', 'status_flags').out_of_service }}`.
-The attribute is omitted while the device has not reported the flags. Analog `number` entities
+The attribute is omitted while the device has not reported the flags.
+
+The `update_mode` attribute tells how the point is updated: `cov` (COV
+subscription), `poll` (read every 5 minutes, see above) or `none` (not
+subscribed yet, or the subscription is being retried). It is not recorded
+in the history. Analog `number` entities
 take their minimum, maximum and step from the object's `minPresValue`,
 `maxPresValue` and `resolution` when the device provides them.
 
@@ -342,16 +377,21 @@ to use in automations:
   1031010.
 - Mirrors of published objects: `sensor.bacnet_doi_<hub instance>_av_<n>` and
   `binary_sensor.bacnet_doi_<hub instance>_bv_<n>`.
+- Diagnostic entities of an imported device:
+  `binary_sensor.bacnet_doi_<device instance>_connection`,
+  `sensor.bacnet_doi_<device instance>_cov_subscriptions` and
+  `sensor.bacnet_doi_<device instance>_polled_points`.
 
 ## Diagnostics
 
 The hub device and every discovered controller provide diagnostic sensors
 with the BACnet device properties (object name, description, model, firmware,
 vendor, system status) and the network settings (IP address, subnet mask, MAC
-address).
+address). Imported devices also have the **Connection** entity and the point
+counters described under [Requests and unreachable devices](#requests-and-unreachable-devices).
 
 **Download diagnostics** on the integration's page adds, per device, the
-request queue (open and queued requests, silent state, counters), how the
+size of its object list, the request queue (open and queued requests, silent state, counters), how the
 device is read (ReadPropertyMultiple in use, objects per request), the
 background reads (points, intervals, counters, declined COV subscriptions)
 and the property subscriptions it declined; per point, the update mode
@@ -376,9 +416,13 @@ by instance number; the file contains no addresses.
 - **Imported points are missing:** check the device page for disabled
   entities, and make sure the object type is in the list of supported point
   types above.
-- **`address already in use` at startup:** another BACnet application on the
-  same host uses the port. Change the port in the address field or stop the
-  other application.
+- **Repair issue "BACnet port … is in use":** another BACnet application on
+  the same host uses the port. Stop the other application, or change the
+  port in the address field of the hub's options. Home Assistant retries
+  the setup on its own; the issue goes away once the hub has started.
+- **Repair issue "BACnet device … is unreachable":** the device has not
+  answered for more than 15 minutes. Check its power supply and network
+  connection; the issue goes away when the device answers again.
 - **A write from the BACnet side is rejected:** the entity type is not in the
   list of supported write targets above.
 - **Client points update only every few minutes:** the device declined

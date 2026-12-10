@@ -34,6 +34,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the update mode and COV state of every imported point and the property
   subscriptions a device declined. Devices appear under their instance
   number; addresses are left out.
+- Imported points get their unit and device class from the BACnet
+  engineering unit for about 100 common units (temperature, humidity,
+  electrical values, energy, pressure, flow, volume, mass, speed, distance,
+  time, light, sound, conductivity, data rate). `percent-relative-humidity`
+  becomes a humidity sensor; units Home Assistant does not know keep their
+  BACnet name.
+- Every device with imported points gets a diagnostic **Connection**
+  entity. It turns off when the device has left two requests unanswered and
+  sent nothing for a minute since the first, and then shows in
+  `last_contact` when the hub last heard from it.
+  Two more diagnostic sensors, disabled by default, count the device's
+  points updated by COV and the polled points.
+- A repair issue reports a device that has not answered for more than
+  15 minutes; it goes away when the device answers again.
+- A repair issue reports when the hub's UDP port is used by another
+  program. Home Assistant then retries the setup on its own, after 5 s and
+  then with a growing pause of up to 80 s, instead of leaving the
+  integration failed; the issue goes away once the hub has started.
+- Every imported point has an `update_mode` attribute (`cov`, `poll`, or
+  `none` while it is not subscribed yet); it is not recorded in the history.
+- The diagnostics download shows the size of each device's object list.
 
 ### Fixed
 
@@ -90,6 +111,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   subscription as unsupported for all objects of that type until the next
   restart. Only a refusal by the device is remembered now; everything else
   is retried at the next subscription.
+- Energy sensors (kWh) of imported points had the state class
+  `measurement`, which Home Assistant does not accept for energy, so they
+  could not be used in the energy dashboard. Read-only energy and volume
+  sensors are now `total_increasing`.
+- Published entities in `m³/h`, `m³`, `L`, `μg/m³`, `MW` and many other
+  Home Assistant units got no BACnet unit, and `MV` (megavolt) was
+  published as millivolts. Home Assistant units are now matched exactly;
+  the lower-case spellings accepted so far still work.
 
 ### Changed
 
@@ -130,6 +159,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Writes from the BACnet side to Home Assistant are logged on debug level
   instead of info. Failed writes to a device are logged as warnings with
   the object and the device's reason, without values.
+- Units and state classes of imported points: besides the new units and
+  device classes above, `no-units` no longer shows as a unit, and number
+  entities get number device classes. **Long-term statistics:** a sensor
+  whose unit or state class changes with this update asks once for a fix
+  under *Developer tools → Statistics* ("Fix issue"); choose whether to
+  keep or delete its old statistics there. Downgrading does not undo this.
 
 ## [2.4.8] - 2026-12-08
 
