@@ -137,10 +137,16 @@ rest follows with the next attempt.
 | `binary-input` | `binary_sensor` |
 | `binary-output` | `switch` if commandable, otherwise `binary_sensor` |
 | `binary-value` | `switch` |
+| `multi-state-input` | `sensor` |
+| `multi-state-output` | `select` if commandable, otherwise `sensor` |
 | `multi-state-value` | `select` |
 | `characterstring-value` | `text` |
 
-Outputs are commandable when the object has a `priorityArray`.
+Outputs are commandable when the object has a `priorityArray`. Multi-state
+points show the state text of the object (`stateText`), or the state number
+when the object has no texts; multi-state sensors are enum sensors with the
+states as options. A state without a text shows its number, and a text that
+repeats gets the state number appended, for example `Off (4)`.
 
 ### Units
 
@@ -263,20 +269,58 @@ unreachable device is reported after about 12 s, when no copy of the write
 is left in flight.
 
 Release a point with the `bacnet_hub.release` service or with the bundled tile
-feature (see below). Commandable points expose two extra state attributes:
+feature (see below). Commandable points (outputs with a priority array,
+including multi-state outputs) expose two extra state attributes:
 
 - `priority_array`: all 16 slots, `null` for free ones (not recorded in the
   database).
 - `relinquish_default`: the value that applies when no slot is occupied.
+
+### Safety on running plants
+
+- **Priority:** writes from Home Assistant use the configured write
+  priority, `8` (*Manual Operator*) by default. Such a value overrides the
+  controller's own program until it is released.
+- **Life safety:** priorities `1` and `2` (*Manual Life Safety* and
+  *Automatic Life Safety*) are reserved for life-safety functions. The
+  services and the release button accept priorities `3` to `16` only; the
+  write priority option accepts `8` to `16`. `write_property` does not
+  write the priority array itself, which BACnet defines as read-only.
+- **One write per command:** the hub never repeats a write (see above) and
+  re-reads the point right after it.
+- **Targets:** a device, area or label as target stands for the BACnet
+  points in it; its other entities, such as the device's diagnostic
+  entities, are left out.
+- **Permissions:** when a user calls a service, from a dashboard or the
+  developer tools, the hub checks the user's Home Assistant permissions,
+  just like Home Assistant does for its own entity services:
+  - `release`, `set_out_of_service`, `set_present_value` and
+    `write_property` need permission to control the target entities,
+    `read_property` permission to read them. Naming an entity without that
+    permission fails the call; such entities of a targeted device, area or
+    label are left out.
+  - Addressing an object by `device` and `object`, `remove_missing_points`
+    and `reload` are for administrators only.
+  - Automations are not restricted. A script runs with the permissions of
+    the user who started it.
+  - Users of Home Assistant's standard *Users* group may control all
+    entities; the entity checks matter for users with restricted
+    permissions.
+- **Logging:** failed writes are logged as warnings with the object and the
+  device's reason; values and addresses appear on debug level only.
+  Home Assistant keeps the calling user with every service call, so the
+  logbook and the traces show who triggered a change.
 
 ## Services
 
 ### `bacnet_hub.release`
 
 Releases a priority slot on one or more commandable client points. Target the
-points by entity; `priority` is optional and defaults to `8`. Only points with
-a priority array are accepted. The point is re-read right after the release,
-and with several targets all errors are reported together at the end.
+points by entity, device, area or label; `priority` is optional, `3` to
+`16`, and defaults to `8`.
+Only points with a priority array are accepted. The point is re-read right
+after the release, and with several targets all errors are reported together
+at the end.
 
 ```yaml
 service: bacnet_hub.release
@@ -323,6 +367,57 @@ data: {value: 21.5}
 
 Note that Developer tools → *Set state* only changes the state inside Home
 Assistant and never reaches the device; use this service instead.
+
+### `bacnet_hub.read_property`
+
+Reads one property right away and returns it as the service response. Target
+one imported point by entity, or, as an administrator, any object of a
+discovered device with `device` (the device) and `object` (for example
+`analog-value,3` or `analog-value:3`). `property` defaults to `presentValue`;
+an array element is given as `priorityArray[8]` or with `array_index`.
+Proprietary objects and properties are given by number.
+
+```yaml
+service: bacnet_hub.read_property
+target:
+  entity_id: switch.bacnet_doi_1031010_bo_1
+data:
+  property: priorityArray
+response_variable: result
+```
+
+The response is `{"value": …}`: numbers, texts and booleans as they are,
+enumerations by name (`active`, `degrees-celsius`), arrays such as the
+priority array as lists (`null` for free slots), structures as mappings. The
+request does not wait for background reads; an error names the object and
+the device's reason.
+
+### `bacnet_hub.write_property`
+
+Writes one property with a single WriteProperty request, for example a
+setpoint at another priority or the `relinquishDefault` of an output.
+Targets as for `read_property`; with entities, every target is written.
+`value` is converted to the property's datatype; an empty value (`null`)
+writes BACnet `Null`, which releases the slot given in `priority`.
+`priority` is optional, `3` to `16`. Without it, a commandable object
+takes a written present value at priority `16`, the lowest one; other
+properties ignore it. The priority array cannot be written; command a point
+through `presentValue` with a `priority` instead. The imported point of the
+object is re-read right after the write.
+
+```yaml
+# Fallback value of an output when all slots are free
+service: bacnet_hub.write_property
+target:
+  entity_id: number.bacnet_doi_1031010_ao_2
+data:
+  property: relinquishDefault
+  value: 20
+```
+
+Unlike `set_present_value`, this service does not use the configured write
+priority, and it writes exactly what it is given; use it with care on a
+running plant.
 
 ### `bacnet_hub.remove_missing_points`
 
@@ -374,7 +469,8 @@ to use in automations:
 - Imported client points:
   `<platform>.bacnet_doi_<device instance>_<type>_<object instance>`, for
   example `switch.bacnet_doi_1031010_bo_1` for Binary Output 1 of device
-  1031010.
+  1031010. `<type>` is `ai`, `ao`, `av`, `bi`, `bo`, `bv`, `mi`, `mo`, `mv`
+  or `csv`.
 - Mirrors of published objects: `sensor.bacnet_doi_<hub instance>_av_<n>` and
   `binary_sensor.bacnet_doi_<hub instance>_bv_<n>`.
 - Diagnostic entities of an imported device:

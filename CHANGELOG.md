@@ -55,9 +55,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Every imported point has an `update_mode` attribute (`cov`, `poll`, or
   `none` while it is not subscribed yet); it is not recorded in the history.
 - The diagnostics download shows the size of each device's object list.
+- Multi-state inputs and outputs are imported: inputs as enum sensors with
+  the state texts as options, commandable outputs as selects with the
+  priority array attributes and the release service and button, other
+  outputs as sensors. Devices with such objects get them as enabled
+  entities with the update (`…_mi_<n>`, `…_mo_<n>`).
+- `bacnet_hub.read_property` reads any property of an imported point, or,
+  for administrators, of any object of a discovered device, and returns it
+  as the service response.
+- `bacnet_hub.write_property` writes any property, with an optional
+  priority and array index, for example `relinquishDefault`. It sends one
+  WriteProperty request and re-reads the point right after it. The priority
+  array itself, read-only in BACnet, is not written.
 
 ### Fixed
 
+- A multi-state point whose state texts contained an empty or repeated
+  text showed the wrong state, and choosing an option could write another
+  state than the one chosen. Every option now stands for its own state; a
+  state without text shows its number and a repeated text gets the state
+  number appended. `set_present_value` takes these options as well, and
+  ignores case only where that leaves a single state.
+- The point services with a device, area or label as target failed for
+  every entity there that is not a BACnet point, such as the device's
+  diagnostic entities. Only the points are used now.
 - Requests to a device were all sent at once; with 256 of them open,
   bacpypes3 stops the whole of Home Assistant. Each device now gets at most
   4 background requests (import, polling, COV subscriptions) and 16
@@ -159,6 +180,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Writes from the BACnet side to Home Assistant are logged on debug level
   instead of info. Failed writes to a device are logged as warnings with
   the object and the device's reason, without values.
+- **Permissions:** the point services check the permissions of the user
+  who calls them. `release`, `set_out_of_service`, `set_present_value`
+  and `write_property` need control permission on the target entities,
+  `read_property` read permission; `remove_missing_points`, `reload` and
+  addressing an object by device are for administrators only. Automations
+  are not affected, and users of the standard *Users* group may control
+  all entities as before.
+- **Life safety:** the services and the release button no longer accept
+  priorities 1 and 2 (*Manual* and *Automatic Life Safety*); they take 3
+  to 16. A release button configured with priority 1 or 2 shows a
+  configuration error.
 - Units and state classes of imported points: besides the new units and
   device classes above, `no-units` no longer shows as a unit, and number
   entities get number device classes. **Long-term statistics:** a sensor
