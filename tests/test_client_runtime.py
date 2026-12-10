@@ -53,6 +53,9 @@ def test_point_has_priority_array(raw: Any, expected: bool) -> None:
         ("av", True, True, True),
         ("bv", True, True, True),
         ("mv", True, True, True),
+        ("mi", True, False, False),
+        ("mo", True, True, True),
+        ("mo", False, False, False),
         ("csv", False, True, False),
         ("ao", False, False, False),
         ("ao", True, True, True),
@@ -76,6 +79,9 @@ def test_point_writable_and_commandable(
         ("bi", False, "binary_sensor"),
         ("csv", False, "text"),
         ("mv", True, "select"),
+        ("mi", False, "sensor"),
+        ("mo", True, "select"),
+        ("mo", False, "sensor"),
         ("av", True, "number"),
         ("ao", True, "number"),
         ("ao", False, "sensor"),
@@ -515,6 +521,8 @@ async def test_object_list_keeps_supported_point_objects_in_order() -> None:
             "binary-output,3",
             "trend-log,1",
             "multi-state-value,2",
+            "multi-state-input,4",
+            "multi-state-output,5",
         ]
     )
 
@@ -524,9 +532,11 @@ async def test_object_list_keeps_supported_point_objects_in_order() -> None:
         ("analog-input", 0),
         ("binary-output", 3),
         ("multi-state-value", 2),
+        ("multi-state-input", 4),
+        ("multi-state-output", 5),
     ]
     assert result.network_port == 1
-    assert result.size == 6
+    assert result.size == 8
     assert device.targets == {"device,1031010"}
 
 

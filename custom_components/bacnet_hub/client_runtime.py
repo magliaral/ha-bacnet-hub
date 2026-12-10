@@ -102,6 +102,8 @@ CLIENT_WRITE_READBACK_DELAY_SECONDS = 1.0
 
 CLIENT_DIAGNOSTIC_FIELDS: list[tuple[str, str]] = list(HUB_DIAGNOSTIC_FIELDS)
 NETWORK_DIAGNOSTIC_KEYS = {"ip_address", "ip_subnet_mask", "mac_address_raw"}
+# Point type slugs whose presentValue is a 1-based state number.
+MULTI_STATE_SLUGS = frozenset({"mi", "mo", "mv"})
 CLIENT_POINT_SUPPORTED_TYPES: dict[str, tuple[str, str]] = {
     "analoginput": ("ai", "analog-input"),
     "analogoutput": ("ao", "analog-output"),
@@ -109,6 +111,8 @@ CLIENT_POINT_SUPPORTED_TYPES: dict[str, tuple[str, str]] = {
     "binaryinput": ("bi", "binary-input"),
     "binaryoutput": ("bo", "binary-output"),
     "binaryvalue": ("bv", "binary-value"),
+    "multistateinput": ("mi", "multi-state-input"),
+    "multistateoutput": ("mo", "multi-state-output"),
     "multistatevalue": ("mv", "multi-state-value"),
     "characterstringvalue": ("csv", "characterstring-value"),
 }
@@ -522,7 +526,7 @@ def _point_native_value_from_payload(point: dict[str, Any]) -> StateType:
             return inactive_text or "inactive"
         return str(value)
 
-    if type_slug == "mv":
+    if type_slug in MULTI_STATE_SLUGS:
         idx = _to_int(value)
         texts = point.get("state_text")
         if idx is not None and isinstance(texts, (list, tuple)):
@@ -535,6 +539,36 @@ def _point_native_value_from_payload(point: dict[str, Any]) -> StateType:
     if isinstance(value, (str, int, float)):
         return value
     return str(value)
+
+
+def _multi_state_options(point: dict[str, Any]) -> list[str]:
+    """Options of a multi-state point, option n for state n: its state texts,
+    otherwise the state numbers up to numberOfStates (at most 128).
+
+    A state without a text gets its number and a repeated text gets the
+    state number appended, so an option never stands for two states.
+    """
+    texts = point.get("state_text")
+    options: list[str] = []
+    if isinstance(texts, (list, tuple)) and any(str(item).strip() for item in texts):
+        for number, item in enumerate(texts, 1):
+            option = str(item).strip() or str(number)
+            while option in options:
+                option = f"{option} ({number})"
+            options.append(option)
+    if not options:
+        count = _to_int(point.get("number_of_states")) or 0
+        if count > 0:
+            options = [str(idx) for idx in range(1, min(count, 128) + 1)]
+    return options
+
+
+def _multi_state_option(point: dict[str, Any], options: list[str]) -> str | None:
+    """The option of the point's presentValue (a 1-based state number)."""
+    idx = _to_int(point.get("present_value"))
+    if idx is not None and 0 < idx <= len(options):
+        return options[idx - 1]
+    return None
 
 
 def _point_has_priority_array(point: dict[str, Any]) -> bool:
@@ -579,12 +613,16 @@ def _coerce_present_value(point: dict[str, Any], value: Any) -> Any:
         if flag is None:
             raise ServiceValidationError(f"{value!r} is not a binary value (on/off, true/false, 1/0)")
         return 1 if flag else 0
-    if type_slug == "mv":
-        texts = point.get("state_text")
-        if isinstance(texts, (list, tuple)):
-            normalized = [str(item).strip().lower() for item in texts]
-            if str(value).strip().lower() in normalized:
-                return normalized.index(str(value).strip().lower()) + 1
+    if type_slug in MULTI_STATE_SLUGS:
+        # The options the entity offers, e.g. "Off (4)" for a repeated text;
+        # ignoring case only where that leaves a single state.
+        options = _multi_state_options(point)
+        wanted = str(value).strip()
+        if wanted in options:
+            return options.index(wanted) + 1
+        folded = [option.casefold() for option in options]
+        if folded.count(wanted.casefold()) == 1:
+            return folded.index(wanted.casefold()) + 1
         index = _to_int(value) if not isinstance(value, bool) else None
         if index is None or index < 1:
             raise ServiceValidationError(
@@ -619,7 +657,7 @@ def _point_is_writable(point: dict[str, Any]) -> bool:
     type_slug = str(point.get("type_slug") or "").strip().lower()
     if type_slug in {"av", "bv", "mv", "csv"}:
         return True
-    if type_slug in {"ao", "bo"}:
+    if type_slug in {"ao", "bo", "mo"}:
         return _point_has_priority_array(point)
     return False
 
@@ -627,7 +665,7 @@ def _point_is_writable(point: dict[str, Any]) -> bool:
 def _point_is_commandable(point: dict[str, Any]) -> bool:
     """Commandable per BACnet: object exposes a priority array we can write to."""
     type_slug = str(point.get("type_slug") or "").strip().lower()
-    return type_slug in {"ao", "bo", "av", "bv", "mv"} and _point_has_priority_array(point)
+    return type_slug in {"ao", "bo", "mo", "av", "bv", "mv"} and _point_has_priority_array(point)
 
 
 def _client_instance_for(point: dict[str, Any], client_id: str) -> int:
@@ -680,11 +718,11 @@ def _point_platform(point: dict[str, Any]) -> str:
     type_slug = str(point.get("type_slug") or "").strip().lower()
     if type_slug == "csv":
         return "text"
-    if type_slug in {"ai"}:
+    if type_slug in {"ai", "mi"}:
         return "sensor"
     if type_slug == "bi":
         return "binary_sensor"
-    if type_slug == "mv":
+    if type_slug in {"mv", "mo"}:
         return "select" if _point_is_writable(point) else "sensor"
     if type_slug in {"av", "ao"}:
         return "number" if _point_is_writable(point) else "sensor"
@@ -1402,6 +1440,7 @@ async def _read_client_runtime(
 _POINT_COMMON_PROPERTIES = ("objectName", "description", "presentValue", "statusFlags")
 _POINT_ANALOG_PROPERTIES = ("units", "minPresValue", "maxPresValue", "resolution")
 _POINT_BINARY_PROPERTIES = ("activeText", "inactiveText")
+_POINT_MULTI_STATE_PROPERTIES = ("stateText", "numberOfStates")
 _POINT_COMMAND_PROPERTIES = ("priorityArray", "relinquishDefault")
 # Properties read at import, per point type: those the standard defines for
 # the type. priorityArray is optional for values and outputs; a device
@@ -1413,7 +1452,9 @@ CLIENT_POINT_PROPERTIES: dict[str, tuple[str, ...]] = {
     "bi": _POINT_COMMON_PROPERTIES + _POINT_BINARY_PROPERTIES,
     "bo": _POINT_COMMON_PROPERTIES + _POINT_BINARY_PROPERTIES + _POINT_COMMAND_PROPERTIES,
     "bv": _POINT_COMMON_PROPERTIES + _POINT_BINARY_PROPERTIES + _POINT_COMMAND_PROPERTIES,
-    "mv": _POINT_COMMON_PROPERTIES + ("stateText", "numberOfStates") + _POINT_COMMAND_PROPERTIES,
+    "mi": _POINT_COMMON_PROPERTIES + _POINT_MULTI_STATE_PROPERTIES,
+    "mo": _POINT_COMMON_PROPERTIES + _POINT_MULTI_STATE_PROPERTIES + _POINT_COMMAND_PROPERTIES,
+    "mv": _POINT_COMMON_PROPERTIES + _POINT_MULTI_STATE_PROPERTIES + _POINT_COMMAND_PROPERTIES,
     "csv": _POINT_COMMON_PROPERTIES + _POINT_COMMAND_PROPERTIES,
 }
 

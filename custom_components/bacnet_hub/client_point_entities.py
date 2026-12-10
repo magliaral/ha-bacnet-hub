@@ -43,6 +43,7 @@ from .client_runtime import (
     CLIENT_COV_LEASE_SECONDS,
     CLIENT_COV_RENEW_FACTOR,
     CLIENT_WRITE_READBACK_DELAY_SECONDS,
+    MULTI_STATE_SLUGS,
     _client_cov_signal,
     _client_cov_unsupported,
     _client_device_info,
@@ -55,6 +56,8 @@ from .client_runtime import (
     _cov_process_identifier,
     _cov_unsupported_key,
     _entry_write_priority,
+    _multi_state_option,
+    _multi_state_options,
     _point_entity_id,
     _point_has_priority_array,
     _point_is_commandable,
@@ -1127,6 +1130,9 @@ class BacnetClientPointSensor(BacnetClientPointEntityBase, SensorEntity):
         self._attr_extra_state_attributes: dict[str, Any] = {}
 
     def _apply_point_state(self, point: dict[str, Any]) -> None:
+        if str(point.get("type_slug") or "") in MULTI_STATE_SLUGS:
+            self._apply_multi_state(point)
+            return
         unit = point_unit(point.get("unit"))
         self._attr_native_unit_of_measurement = unit.unit
         self._attr_device_class = unit.device_class
@@ -1135,6 +1141,19 @@ class BacnetClientPointSensor(BacnetClientPointEntityBase, SensorEntity):
         if str(point.get("type_slug") or "") in {"ai", "ao", "av"} and isinstance(native_value, (int, float)):
             self._attr_state_class = sensor_state_class(unit.device_class)
         self._attr_native_value = native_value
+
+    def _apply_multi_state(self, point: dict[str, Any]) -> None:
+        """An enum sensor of the state texts; the state number without them."""
+        options = _multi_state_options(point)
+        self._attr_native_unit_of_measurement = None
+        self._attr_state_class = None
+        self._attr_device_class = SensorDeviceClass.ENUM if options else None
+        self._attr_options = options or None
+        self._attr_native_value = (
+            _multi_state_option(point, options)
+            if options
+            else _point_native_value_from_payload(point)
+        )
 
 
 class BacnetClientPointBinarySensor(BacnetClientPointEntityBase, BinarySensorEntity):
@@ -1259,22 +1278,8 @@ class BacnetClientPointSelect(BacnetClientPointEntityBase, SelectEntity):
         self._attr_current_option: str | None = None
 
     def _apply_point_state(self, point: dict[str, Any]) -> None:
-        texts = point.get("state_text")
-        options: list[str] = []
-        if isinstance(texts, (list, tuple)):
-            options = [str(item).strip() for item in texts if str(item).strip()]
-        if not options:
-            count = _to_int(point.get("number_of_states")) or 0
-            if count > 0:
-                options = [str(idx) for idx in range(1, min(count, 128) + 1)]
-        self._attr_options = options
-
-        idx = _to_int(point.get("present_value"))
-        self._attr_current_option = None
-        if idx is not None and options:
-            pos = int(idx) - 1
-            if 0 <= pos < len(options):
-                self._attr_current_option = options[pos]
+        self._attr_options = _multi_state_options(point)
+        self._attr_current_option = _multi_state_option(point, self._attr_options)
 
     async def async_select_option(self, option: str) -> None:
         point = self._get_point()
