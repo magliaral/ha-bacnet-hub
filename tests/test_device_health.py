@@ -57,10 +57,12 @@ class FakeDeviceRegistry:
     def __init__(self) -> None:
         self.client_ids = {"client_5"}
 
-    def async_get_device(self, *, identifiers: set[tuple[str, str]]) -> Any:
-        return next(
-            (object() for domain, client_id in identifiers if client_id in self.client_ids), None
-        )
+    def async_get_device_by_identifier(self, identifier: tuple[str, str], entry_id: str) -> Any:
+        assert entry_id == ENTRY_ID
+        return object() if identifier[1] in self.client_ids else None
+
+    def async_get_device(self, **_kwargs: Any) -> Any:
+        raise AssertionError("deprecated, removed in Home Assistant 2027.8")
 
 
 @pytest.fixture

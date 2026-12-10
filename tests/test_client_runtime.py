@@ -368,6 +368,30 @@ def test_client_device_info_resolves_hub_from_registry(monkeypatch: pytest.Monke
     assert len(lookups) == 1
 
 
+def test_registry_device_prefers_the_lookup_by_identifier() -> None:
+    from types import SimpleNamespace
+
+    from custom_components.bacnet_hub import client_runtime as rt
+
+    class Registry:
+        def async_get_device_by_identifier(self, identifier: Any, config_entry_id: str) -> Any:
+            return SimpleNamespace(id=f"{identifier[1]}@{config_entry_id}")
+
+        def async_get_device(self, **_kwargs: Any) -> Any:
+            raise AssertionError("deprecated, removed in Home Assistant 2027.8")
+
+    class LegacyRegistry:  # Home Assistant 2026.3
+        def async_get_device(self, *, identifiers: set[tuple[str, str]]) -> Any:
+            return SimpleNamespace(id=next(iter(identifiers))[1])
+
+    assert rt._registry_device(Registry(), ("bacnet_hub", "client-1"), "entry-1").id == (
+        "client-1@entry-1"
+    )
+    assert rt._registry_device(LegacyRegistry(), ("bacnet_hub", "client-1"), "entry-1").id == (
+        "client-1"
+    )
+
+
 def test_client_device_info_without_hub_device_omits_link(monkeypatch: pytest.MonkeyPatch) -> None:
     from custom_components.bacnet_hub import client_runtime as rt
 

@@ -32,6 +32,7 @@ from .client_runtime import (
     _doi_entity_id,
     _entry_client_points,
     _entry_points_signal,
+    _registry_device,
 )
 from .const import DOMAIN, KEY_CLIENT_POINT_ENTITIES, client_display_name
 
@@ -97,7 +98,7 @@ def async_update_device_health(hass: HomeAssistant, entry_id: str) -> None:
         client_id = str(client_id)
         point = next(iter(points.values()), None) or {}
         instance = _client_instance_for(point, client_id)
-        if not points or devices.async_get_device(identifiers={(DOMAIN, client_id)}) is None:
+        if not points or _registry_device(devices, (DOMAIN, client_id), entry_id) is None:
             # No points (any more), not set up yet, or deleted by the user:
             # not checked, no issue for it.
             if health.pop(client_id, None) is not None:

@@ -316,6 +316,21 @@ def _hub_device_id_set(hass: HomeAssistant, entry_id: str, device_id: str) -> No
     _hub_device_ids(hass)[entry_id] = str(device_id)
 
 
+def _registry_device(
+    registry: dr.DeviceRegistry, identifier: tuple[str, str], entry_id: str
+) -> dr.DeviceEntry | None:
+    """The entry's device with this identifier.
+
+    Newer Home Assistant versions deprecate async_get_device (it stops
+    working in 2027.8) for async_get_device_by_identifier, which 2026.3 does
+    not have yet.
+    """
+    lookup = getattr(registry, "async_get_device_by_identifier", None)
+    if lookup is not None:
+        return lookup(identifier, entry_id)
+    return registry.async_get_device(identifiers={identifier})
+
+
 def _hub_device_id(hass: HomeAssistant, entry_id: str) -> str | None:
     """Registry id of the hub device that represents this config entry."""
     cached = _hub_device_ids(hass).get(entry_id)
@@ -325,12 +340,7 @@ def _hub_device_id(hass: HomeAssistant, entry_id: str) -> str | None:
         registry = dr.async_get(hass)
     except Exception:
         return None
-    identifier = (DOMAIN, entry_id)
-    lookup = getattr(registry, "async_get_device_by_identifier", None)
-    if lookup is not None:
-        device = lookup(identifier, entry_id)
-    else:
-        device = registry.async_get_device(identifiers={identifier})
+    device = _registry_device(registry, (DOMAIN, entry_id), entry_id)
     if device is None:
         return None
     _hub_device_id_set(hass, entry_id, device.id)

@@ -15,10 +15,6 @@ from homeassistant.components.sensor import (
     SensorStateClass,
 )
 from homeassistant.const import (
-    CONCENTRATION_MICROGRAMS_PER_CUBIC_METER,
-    CONCENTRATION_MILLIGRAMS_PER_CUBIC_METER,
-    CONCENTRATION_PARTS_PER_BILLION,
-    CONCENTRATION_PARTS_PER_MILLION,
     DEGREE,
     LIGHT_LUX,
     PERCENTAGE,
@@ -47,6 +43,14 @@ from homeassistant.const import (
 
 _D = SensorDeviceClass
 
+# Concentrations as text: Home Assistant deprecated its CONCENTRATION_*
+# constants (removed in 2027.8) for UnitOfRatio/UnitOfDensity, which 2026.3
+# does not have yet.
+_PPM = "ppm"
+_PPB = "ppb"
+_UG_PER_M3 = "μg/m³"
+_MG_PER_M3 = "mg/m³"
+
 # BACnet engineering unit, as bacpypes3 prints it, -> Home Assistant unit and
 # sensor device class. Units missing here keep their BACnet text and get no
 # device class.
@@ -64,10 +68,10 @@ _UNITS: dict[str, tuple[str | None, SensorDeviceClass | None]] = {
     "percent-relative-humidity": (PERCENTAGE, _D.HUMIDITY),
     "power-factor": (None, _D.POWER_FACTOR),
     "ph": (None, _D.PH),
-    "parts-per-million": (CONCENTRATION_PARTS_PER_MILLION, None),
-    "parts-per-billion": (CONCENTRATION_PARTS_PER_BILLION, None),
-    "micrograms-per-cubic-meter": (CONCENTRATION_MICROGRAMS_PER_CUBIC_METER, None),
-    "milligrams-per-cubic-meter": (CONCENTRATION_MILLIGRAMS_PER_CUBIC_METER, None),
+    "parts-per-million": (_PPM, None),
+    "parts-per-billion": (_PPB, None),
+    "micrograms-per-cubic-meter": (_UG_PER_M3, None),
+    "milligrams-per-cubic-meter": (_MG_PER_M3, None),
     # Electrical
     "millivolts": (UnitOfElectricPotential.MILLIVOLT, _D.VOLTAGE),
     "volts": (UnitOfElectricPotential.VOLT, _D.VOLTAGE),
@@ -276,10 +280,10 @@ _HA_UNITS: dict[str, str] = {
     UnitOfTemperature.FAHRENHEIT: "degrees-fahrenheit",
     UnitOfTemperature.KELVIN: "kelvin",
     PERCENTAGE: "percent",
-    CONCENTRATION_PARTS_PER_MILLION: "parts-per-million",
-    CONCENTRATION_PARTS_PER_BILLION: "parts-per-billion",
-    CONCENTRATION_MICROGRAMS_PER_CUBIC_METER: "micrograms-per-cubic-meter",
-    CONCENTRATION_MILLIGRAMS_PER_CUBIC_METER: "milligrams-per-cubic-meter",
+    _PPM: "parts-per-million",
+    _PPB: "parts-per-billion",
+    _UG_PER_M3: "micrograms-per-cubic-meter",
+    _MG_PER_M3: "milligrams-per-cubic-meter",
     UnitOfElectricPotential.MILLIVOLT: "millivolts",
     UnitOfElectricPotential.VOLT: "volts",
     UnitOfElectricPotential.KILOVOLT: "kilovolts",
