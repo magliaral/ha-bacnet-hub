@@ -33,6 +33,7 @@ from .helpers.bacnet import (
 from .publisher import BacnetPublisher
 from .protocol.reads import DeviceReader
 from .protocol.throttle import PeerThrottle
+from .protocol.values import parse_device_status
 from .const import (
     CONF_DEVICE_DESCRIPTION,
     CONF_DEVICE_NAME,
@@ -95,14 +96,6 @@ _ADDR_RE = re.compile(
     r"(?::(?P<port>\d{1,5}))?\s*$"
 )
 
-_SYSTEM_STATUS_LABELS: dict[int, str] = {
-    0: "operational",
-    1: "operational_read_only",
-    2: "download_required",
-    3: "download_in_progress",
-    4: "non_operational",
-    5: "backup_in_progress",
-}
 CLIENT_IAM_CACHE_KEY = "client_iam_cache"
 
 # ---------------------- Network/Address Helpers -----------------------------
@@ -164,29 +157,6 @@ def _split_ip_prefix_port(address_str: str) -> tuple[str, int, int]:
         prefix = _DEFAULT_PREFIX
     port = int(m.group("port") or _DEFAULT_PORT)
     return ip, prefix, port
-
-
-def _normalize_system_status(value: Any) -> tuple[int | None, str]:
-    raw = str(value or "").strip()
-    if not raw:
-        return None, "unknown"
-
-    code_match = re.search(r"\b([0-5])\b", raw)
-    if code_match:
-        code = int(code_match.group(1))
-        return code, _SYSTEM_STATUS_LABELS.get(code, "unknown")
-
-    token = raw.split(".")[-1].strip().lower()
-    token = re.sub(r"[^a-z0-9]+", "_", token).strip("_")
-    if token.isdigit():
-        code = int(token)
-        return code, _SYSTEM_STATUS_LABELS.get(code, "unknown")
-
-    for code, label in _SYSTEM_STATUS_LABELS.items():
-        if token == label:
-            return code, label
-
-    return None, token or "unknown"
 
 
 def _preflight_bind(address_str: str) -> None:
@@ -537,7 +507,8 @@ class BacnetHubServer:
         self.device_object = device_object
         self.device_object_identifier = f"OBJECT_DEVICE:{self.instance}"
         status_value = getattr(device_object, "systemStatus", self.system_status)
-        self.system_status_code, self.system_status = _normalize_system_status(status_value)
+        self.system_status_code, label = parse_device_status(status_value)
+        self.system_status = label or "unknown"
 
         # Network port object
         network_port_object = network_port_object_class(

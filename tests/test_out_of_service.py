@@ -27,9 +27,7 @@ from custom_components.bacnet_hub.client_point_entities import (
 from custom_components.bacnet_hub.client_runtime import (
     _async_set_point_out_of_service,
     _client_points_get,
-    _parse_status_flags,
     _point_state_attributes,
-    _status_flags_names,
     _to_bool,
     _write_client_point_property,
 )
@@ -90,22 +88,6 @@ class FakeApp:
 )
 def test_to_bool(raw: Any, expected: bool | None) -> None:
     assert _to_bool(raw) is expected
-
-
-def test_status_flags_names_and_parse() -> None:
-    assert _status_flags_names(StatusFlags([0, 1, 0, 1])) == ["fault", "out-of-service"]
-    assert _status_flags_names(StatusFlags([0, 0, 0, 0])) == []
-    assert _status_flags_names("in-alarm") == ["in-alarm"]
-    assert _status_flags_names(["fault"]) == ["fault"]
-    assert _status_flags_names(None) is None
-    assert _parse_status_flags([]) == {
-        "in_alarm": False, "fault": False, "overridden": False, "out_of_service": False,
-    }
-    assert _parse_status_flags("in-alarm;overridden;out-of-service") == {
-        "in_alarm": True, "fault": False, "overridden": True, "out_of_service": True,
-    }
-    assert list(_parse_status_flags([])) == ["in_alarm", "fault", "overridden", "out_of_service"]
-    assert _parse_status_flags(None) is None
 
 
 def test_point_state_attributes_sensor_and_switch() -> None:

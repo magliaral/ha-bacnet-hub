@@ -35,6 +35,8 @@ from .protocol.errors import FailureKind, classify
 from .protocol.poller import CONTROL_POLL_SECONDS, POLL_SECONDS, Stream
 from .protocol.reads import device_reader, property_name
 from .protocol.throttle import PeerSilentError, RequestClass, request_class
+from .protocol.values import parse_priority_array, parse_status_flag_names
+from .units import ha_unit, sensor_device_class
 from .client_runtime import (
     CLIENT_COV_IAM_REFRESH_MIN_SECONDS,
     CLIENT_COV_LEASE_JITTER_SECONDS,
@@ -53,8 +55,6 @@ from .client_runtime import (
     _cov_process_identifier,
     _cov_unsupported_key,
     _entry_write_priority,
-    _normalize_bacnet_unit,
-    _normalize_priority_array,
     _point_entity_id,
     _point_has_priority_array,
     _point_is_commandable,
@@ -64,8 +64,6 @@ from .client_runtime import (
     _point_unique_id,
     _point_updates,
     _safe_text,
-    _sensor_device_class_from_unit,
-    _status_flags_names,
     _to_float,
     _to_int,
 )
@@ -1043,12 +1041,12 @@ class BacnetClientPointEntityBase(BacnetClientPointBase):
             if key == "presentValue":
                 point["present_value"] = value
             elif key == "statusFlags":
-                names = _status_flags_names(value)
+                names = parse_status_flag_names(value)
                 if names is None:
                     continue
                 point["status_flags"] = names
             elif key == "priorityArray":
-                priority_array = _normalize_priority_array(value)
+                priority_array = parse_priority_array(value)
                 if priority_array is None:
                     continue
                 point["priority_array"] = priority_array
@@ -1107,8 +1105,8 @@ class BacnetClientPointSensor(BacnetClientPointEntityBase, SensorEntity):
         self._attr_extra_state_attributes: dict[str, Any] = {}
 
     def _apply_point_state(self, point: dict[str, Any]) -> None:
-        self._attr_native_unit_of_measurement = _normalize_bacnet_unit(point.get("unit"))
-        self._attr_device_class = _sensor_device_class_from_unit(self._attr_native_unit_of_measurement)
+        self._attr_native_unit_of_measurement = ha_unit(point.get("unit"))
+        self._attr_device_class = sensor_device_class(self._attr_native_unit_of_measurement)
         native_value = _point_native_value_from_payload(point)
         self._attr_state_class = None
         if str(point.get("type_slug") or "") in {"ai", "ao", "av"} and isinstance(native_value, (int, float)):
@@ -1165,8 +1163,8 @@ class BacnetClientPointNumber(BacnetClientPointEntityBase, NumberEntity):
         self._attr_device_class: SensorDeviceClass | None = None
 
     def _apply_point_state(self, point: dict[str, Any]) -> None:
-        self._attr_native_unit_of_measurement = _normalize_bacnet_unit(point.get("unit"))
-        self._attr_device_class = _sensor_device_class_from_unit(self._attr_native_unit_of_measurement)
+        self._attr_native_unit_of_measurement = ha_unit(point.get("unit"))
+        self._attr_device_class = sensor_device_class(self._attr_native_unit_of_measurement)
         value = point.get("present_value")
         try:
             self._attr_native_value = round(float(value), 1) if value is not None else None

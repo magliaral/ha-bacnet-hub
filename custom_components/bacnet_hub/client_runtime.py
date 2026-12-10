@@ -16,7 +16,6 @@ from bacpypes3.basetypes import ObjectType, PropertyIdentifier, PropertyReferenc
 from bacpypes3.pdu import Address
 from bacpypes3.primitivedata import Boolean, Null, ObjectIdentifier
 from bacpypes3.service.cov import SubscriptionContextManager
-from homeassistant.components.sensor import SensorDeviceClass
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import device_registry as dr
@@ -38,6 +37,18 @@ from .protocol.errors import FailureKind, classify
 from .protocol.object_list import read_object_list
 from .protocol.reads import device_reader
 from .protocol.throttle import PeerSilentError, RequestClass, RequestDropped, request_class
+from .protocol.values import (
+    ipv4_text,
+    mac_colon_text,
+    mac_from_ip_port,
+    mac_hex,
+    parse_device_status,
+    parse_priority_array,
+    parse_priority_slot,
+    parse_status_flag_names,
+    parse_status_flags,
+)
+from .units import ha_unit
 
 HUB_DIAGNOSTIC_FIELDS: list[tuple[str, str]] = [
     ("description", "Description"),
@@ -148,33 +159,6 @@ def _to_bool(value: Any) -> bool | None:
     return None
 
 
-def _status_flags_names(raw: Any) -> list[str] | None:
-    """Active BACnet status flag names, e.g. ["fault", "out-of-service"].
-
-    ``str(StatusFlags)`` is a semicolon list of the active names and is empty
-    when no flag is set; an empty list therefore means "all clear", None
-    means "not read". A StatusFlags object must not be iterated directly:
-    that yields the raw bits.
-    """
-    if raw is None:
-        return None
-    if type(raw) in (list, tuple):
-        return [str(item).strip() for item in raw if str(item).strip()]
-    return [name.strip() for name in str(raw).split(";") if name.strip()]
-
-
-def _parse_status_flags(raw: Any) -> dict[str, bool] | None:
-    names = _status_flags_names(raw)
-    if names is None:
-        return None
-    return {
-        "in_alarm": "in-alarm" in names,
-        "fault": "fault" in names,
-        "overridden": "overridden" in names,
-        "out_of_service": "out-of-service" in names,
-    }
-
-
 def _object_identifier_text(value: Any) -> str | None:
     if isinstance(value, tuple) and len(value) == 2:
         obj_type, inst = value
@@ -199,109 +183,6 @@ def _object_identifier_instance_text(value: Any, fallback: int | None = None) ->
             return text
     if fallback is not None:
         return str(int(fallback))
-    return None
-
-
-def _normalize_system_status(value: Any) -> tuple[int | None, str | None]:
-    labels = {
-        0: "operational",
-        1: "operational_read_only",
-        2: "download_required",
-        3: "download_in_progress",
-        4: "non_operational",
-        5: "backup_in_progress",
-    }
-    if value is None:
-        return None, None
-
-    for raw in (getattr(value, "value", None), value):
-        try:
-            code = int(raw)  # type: ignore[arg-type]
-            if code in labels:
-                return code, labels[code]
-        except Exception:
-            pass
-
-    text = str(value).strip()
-    if not text:
-        return None, None
-    norm = re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")
-
-    m = re.search(r"(?<!\d)(\d+)(?!\d)", text)
-    if m:
-        code = _to_int(m.group(1))
-        if code is not None and code in labels:
-            return code, labels[code]
-
-    aliases = {
-        "operational": 0,
-        "operational_read_only": 1,
-        "operational_readonly": 1,
-        "download_required": 2,
-        "download_in_progress": 3,
-        "non_operational": 4,
-        "backup_in_progress": 5,
-    }
-    for token, code in aliases.items():
-        if token in norm:
-            return code, labels[code]
-
-    return None, None
-
-
-def _mac_hex(value: Any) -> str | None:
-    if value is None:
-        return None
-    if isinstance(value, (bytes, bytearray)):
-        return bytes(value).hex().upper()
-    text = str(value).strip()
-    if not text:
-        return None
-    hex_only = re.sub(r"[^0-9A-Fa-f]", "", text)
-    if len(hex_only) >= 12 and len(hex_only) % 2 == 0:
-        return hex_only.upper()
-    return None
-
-
-def _mac_colon(value: Any) -> str | None:
-    hex_text = _mac_hex(value)
-    if not hex_text:
-        return None
-    return ":".join(hex_text[idx:idx + 2] for idx in range(0, len(hex_text), 2))
-
-
-def _bacnet_mac_from_ip_port(ip_address: Any, udp_port: Any) -> str | None:
-    ip = str(ip_address or "").strip()
-    port = _to_int(udp_port)
-    parts = ip.split(".")
-    if len(parts) != 4 or port is None or port < 0 or port > 65535:
-        return None
-    try:
-        octets = [int(part) for part in parts]
-    except Exception:
-        return None
-    if any(octet < 0 or octet > 255 for octet in octets):
-        return None
-    return "".join(f"{octet:02X}" for octet in octets) + f"{port:04X}"
-
-
-def _to_ipv4_text(value: Any) -> str | None:
-    if value is None:
-        return None
-    if isinstance(value, (bytes, bytearray)):
-        raw = bytes(value)
-        if len(raw) == 4:
-            return ".".join(str(octet) for octet in raw)
-        return None
-    try:
-        raw = bytes(value)
-        if len(raw) == 4:
-            return ".".join(str(octet) for octet in raw)
-    except Exception:
-        pass
-    text = str(value).strip()
-    if re.fullmatch(r"(?:\d{1,3}\.){3}\d{1,3}", text):
-        return text
     return None
 
 
@@ -606,57 +487,6 @@ def _object_instance(value: Any) -> int | None:
     return None
 
 
-def _normalize_bacnet_unit(value: Any) -> str | None:
-    raw_text = str(value or "").strip()
-    if not raw_text:
-        return None
-
-    norm = re.sub(r"[^a-z0-9]+", "", raw_text.lower())
-    mapping = {
-        "degreescelsius": "\u00b0C",
-        "degreecelsius": "\u00b0C",
-        "degreesfahrenheit": "\u00b0F",
-        "degreefahrenheit": "\u00b0F",
-        "percent": "%",
-        "partspermillion": "ppm",
-        "pascals": "Pa",
-        "kilopascals": "kPa",
-        "watts": "W",
-        "kilowatts": "kW",
-        "wattshour": "Wh",
-        "watthours": "Wh",
-        "kilowatthours": "kWh",
-        "volts": "V",
-        "amperes": "A",
-        "hertz": "Hz",
-    }
-    if norm in mapping:
-        return mapping[norm]
-    if norm in {"c", "degc"}:
-        return "\u00b0C"
-    if norm in {"f", "degf"}:
-        return "\u00b0F"
-    return raw_text
-
-
-def _sensor_device_class_from_unit(unit: str | None) -> SensorDeviceClass | None:
-    normalized = _normalize_bacnet_unit(unit)
-    u = str(normalized or "").strip().lower()
-    if u in {"\u00b0c", "\u00b0f"}:
-        return SensorDeviceClass.TEMPERATURE
-    if u in {"w", "kw"}:
-        return SensorDeviceClass.POWER
-    if u in {"wh", "kwh"}:
-        return SensorDeviceClass.ENERGY
-    if u == "v":
-        return SensorDeviceClass.VOLTAGE
-    if u == "a":
-        return SensorDeviceClass.CURRENT
-    if u == "hz":
-        return SensorDeviceClass.FREQUENCY
-    return None
-
-
 def _point_native_value_from_payload(point: dict[str, Any]) -> StateType:
     value = point.get("present_value")
     if value is None:
@@ -706,61 +536,6 @@ def _point_has_priority_array(point: dict[str, Any]) -> bool:
         return len(raw) > 0
     text = str(raw).strip().lower()
     return bool(text and text not in {"none", "null", "false", "0", "[]", "()"})
-
-
-# Scalar choices of a bacpypes3 PriorityValue, in the order they are probed.
-_PRIORITY_VALUE_SCALAR_CHOICES: tuple[str, ...] = (
-    "real",
-    "double",
-    "unsigned",
-    "integer",
-    "enumerated",
-    "boolean",
-    "characterString",
-)
-
-
-def _normalize_priority_slot(value: Any) -> Any:
-    """Normalize a priorityArray slot (or relinquishDefault) to a plain scalar.
-
-    Returns None for an empty slot. bacpypes3 PriorityValue is a Choice whose
-    null choice yields an empty tuple, so presence must be tested with
-    ``is not None`` instead of truthiness.
-    """
-    if value is None:
-        return None
-    if isinstance(value, (bool, int, float, str)):
-        return value
-    if getattr(value, "null", None) is not None:
-        return None
-    for choice in _PRIORITY_VALUE_SCALAR_CHOICES:
-        raw = getattr(value, choice, None)
-        if raw is None:
-            continue
-        try:
-            if choice in {"real", "double"}:
-                return float(raw)
-            if choice in {"unsigned", "integer", "enumerated"}:
-                return int(raw)
-            if choice == "boolean":
-                return bool(raw)
-            return str(raw)
-        except (TypeError, ValueError):
-            return str(raw)
-    return str(value)
-
-
-def _normalize_priority_array(raw: Any) -> list[Any] | None:
-    """Normalize a priorityArray into a list of exactly 16 slots (None = free)."""
-    if raw is None:
-        return None
-    try:
-        slots = [_normalize_priority_slot(item) for item in raw]
-    except TypeError:
-        return None
-    slots = slots[:16]
-    slots.extend([None] * (16 - len(slots)))
-    return slots
 
 
 def _point_extra_attributes(point: dict[str, Any]) -> dict[str, Any]:
@@ -813,7 +588,7 @@ def _coerce_present_value(point: dict[str, Any], value: Any) -> Any:
 def _point_status_attributes(point: dict[str, Any]) -> dict[str, Any]:
     """The object's status flags as a ``status_flags`` mapping; omitted
     while they have not been read."""
-    flags = _parse_status_flags(point.get("status_flags"))
+    flags = parse_status_flags(point.get("status_flags"))
     return {"status_flags": flags} if flags is not None else {}
 
 
@@ -1054,13 +829,13 @@ def _point_updates(values: dict[str, Any]) -> dict[str, Any]:
     updates: dict[str, Any] = {}
     if values.get("presentValue") is not None:
         updates["present_value"] = values["presentValue"]
-    status_flags = _status_flags_names(values.get("statusFlags"))
+    status_flags = parse_status_flag_names(values.get("statusFlags"))
     if status_flags is not None:
         updates["status_flags"] = status_flags
-    priority_array = _normalize_priority_array(values.get("priorityArray"))
+    priority_array = parse_priority_array(values.get("priorityArray"))
     if priority_array is not None:
         updates["priority_array"] = priority_array
-    relinquish_default = _normalize_priority_slot(values.get("relinquishDefault"))
+    relinquish_default = parse_priority_slot(values.get("relinquishDefault"))
     if relinquish_default is not None:
         updates["relinquish_default"] = relinquish_default
     return updates
@@ -1549,7 +1324,7 @@ async def _read_client_runtime(
         fallback=instance,
     )
     database_revision = _to_int(device.get("databaseRevision"))
-    _, system_status = _normalize_system_status(device.get("systemStatus"))
+    _, system_status = parse_device_status(device.get("systemStatus"))
 
     network = await _read(network_id, CLIENT_NETWORK_PORT_PROPERTIES)
     has_network_object = network.get("objectIdentifier") is not None
@@ -1557,13 +1332,13 @@ async def _read_client_runtime(
     ip_address_raw = network.get("ipAddress")
     ip_subnet_mask_raw = network.get("ipSubnetMask")
     udp_port = _to_int(network.get("bacnetIPUDPPort"))
-    mac_raw = _mac_hex(network.get("macAddress"))
+    mac_raw = mac_hex(network.get("macAddress"))
 
-    ip_address = _to_ipv4_text(ip_address_raw) or _safe_text(ip_address_raw)
-    ip_subnet_mask = _to_ipv4_text(ip_subnet_mask_raw) or _safe_text(ip_subnet_mask_raw)
+    ip_address = ipv4_text(ip_address_raw) or _safe_text(ip_address_raw)
+    ip_subnet_mask = ipv4_text(ip_subnet_mask_raw) or _safe_text(ip_subnet_mask_raw)
     if not mac_raw:
-        mac_raw = _bacnet_mac_from_ip_port(ip_address, udp_port)
-    mac_colon = _mac_colon(mac_raw)
+        mac_raw = mac_from_ip_port(ip_address, udp_port)
+    mac_colon = mac_colon_text(mac_raw)
 
     device_data = {
         "client_instance": instance,
@@ -1703,7 +1478,7 @@ def _point_payload(
             state_text = None
     object_identifier = f"{canonical_type},{int(object_instance)}"
     point_key = f"{type_slug}_{int(object_instance)}"
-    priority_array = _normalize_priority_array(values.get("priorityArray"))
+    priority_array = parse_priority_array(values.get("priorityArray"))
     has_priority_array = priority_array is not None
     writable_from_ha = _point_is_writable(
         {
@@ -1722,8 +1497,8 @@ def _point_payload(
         "object_name": _safe_text(values.get("objectName")) or f"{canonical_type} {int(object_instance)}",
         "description": _safe_text(values.get("description")),
         "present_value": values.get("presentValue"),
-        "unit": _normalize_bacnet_unit(values.get("units")),
-        "status_flags": _status_flags_names(values.get("statusFlags")),
+        "unit": ha_unit(values.get("units")),
+        "status_flags": parse_status_flag_names(values.get("statusFlags")),
         "min_pres_value": _to_float(values.get("minPresValue")),
         "max_pres_value": _to_float(values.get("maxPresValue")),
         "resolution": _to_float(values.get("resolution")),
@@ -1733,7 +1508,7 @@ def _point_payload(
         "inactive_text": _safe_text(values.get("inactiveText")),
         "has_priority_array": has_priority_array,
         "priority_array": priority_array,
-        "relinquish_default": _normalize_priority_slot(values.get("relinquishDefault")),
+        "relinquish_default": parse_priority_slot(values.get("relinquishDefault")),
         "writable_from_ha": writable_from_ha,
     }
 
@@ -1754,7 +1529,7 @@ def _hub_diagnostics(server: Any, merged: Dict[str, Any]) -> Dict[str, Any]:
     integration_version = _safe_text(getattr(device_obj, "applicationSoftwareVersion", None))
     hardware_revision = _safe_text(getattr(device_obj, "hardwareRevision", None))
 
-    _, status_label = _normalize_system_status(getattr(device_obj, "systemStatus", None))
+    _, status_label = parse_device_status(getattr(device_obj, "systemStatus", None))
     system_status = status_label
 
     object_identifier = _object_identifier_instance_text(
@@ -1762,14 +1537,14 @@ def _hub_diagnostics(server: Any, merged: Dict[str, Any]) -> Dict[str, Any]:
         fallback=instance,
     )
 
-    ip_address = _to_ipv4_text(getattr(network_obj, "ipAddress", None))
-    subnet_mask = _to_ipv4_text(getattr(network_obj, "ipSubnetMask", None))
+    ip_address = ipv4_text(getattr(network_obj, "ipAddress", None))
+    subnet_mask = ipv4_text(getattr(network_obj, "ipSubnetMask", None))
     udp_port = _to_int(getattr(network_obj, "bacnetIPUDPPort", None))
 
-    mac_address_raw = _mac_hex(getattr(network_obj, "macAddress", None))
+    mac_address_raw = mac_hex(getattr(network_obj, "macAddress", None))
     if not mac_address_raw:
-        mac_address_raw = _bacnet_mac_from_ip_port(ip_address, udp_port)
-    mac_colon = _mac_colon(mac_address_raw)
+        mac_address_raw = mac_from_ip_port(ip_address, udp_port)
+    mac_colon = mac_colon_text(mac_address_raw)
 
     address = None
 
