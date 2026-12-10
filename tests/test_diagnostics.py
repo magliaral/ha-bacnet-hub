@@ -1,4 +1,4 @@
-"""Diagnostics download: throttle counters per device, point state, no addresses."""
+"""Diagnostics download: network mode, throttle counters per device, point state, no addresses."""
 
 from __future__ import annotations
 
@@ -48,7 +48,8 @@ async def test_diagnostics_name_devices_by_instance_and_leave_out_addresses(monk
             DOMAIN: {
                 "servers": {
                     "entry1": SimpleNamespace(
-                        app=SimpleNamespace(throttle=FakeThrottle(), device_readers={})
+                        app=SimpleNamespace(throttle=FakeThrottle(), device_readers={}),
+                        network_snapshot=lambda: {"mode": "local"},
                     )
                 },
                 "client_point_cache": {
@@ -83,6 +84,7 @@ async def test_diagnostics_name_devices_by_instance_and_leave_out_addresses(monk
 
     result = await async_get_config_entry_diagnostics(hass, SimpleNamespace(entry_id="entry1"))
 
+    assert result["network"] == {"mode": "local"}
     assert set(result["throttle"]) == {"client_5", "other_1"}
     assert result["throttle"]["client_5"]["sent"] == 7
     device = result["devices"]["client_5"]

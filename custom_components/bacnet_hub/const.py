@@ -39,6 +39,22 @@ CONF_WRITE_PRIORITY = "write_priority"
 DEFAULT_WRITE_PRIORITY = 8
 WRITE_PRIORITY_OPTIONS: list[int] = list(range(8, 17))
 
+# Network mode of the hub's BACnet/IP port. As a foreign device the hub
+# registers with a BBMD (ASHRAE 135 Annex J) and reaches devices of other
+# subnets through it. Before these options are saved the hand-set entry keys
+# "foreign" (BBMD address) and "ttl" of older versions apply.
+CONF_NETWORK_MODE = "network_mode"
+NETWORK_MODE_LOCAL = "local"
+NETWORK_MODE_FOREIGN = "foreign"
+NETWORK_MODES: list[str] = [NETWORK_MODE_LOCAL, NETWORK_MODE_FOREIGN]
+CONF_BBMD_ADDRESS = "bbmd_address"
+CONF_FOREIGN_TTL = "foreign_ttl"
+DEFAULT_FOREIGN_TTL = 900
+# fdSubscriptionLifetime is an Unsigned16; below 30 s the renewals only add
+# traffic.
+MIN_FOREIGN_TTL = 30
+MAX_FOREIGN_TTL = 65535
+
 CONF_PUBLISH_MODE = "publish_mode"
 CONF_IMPORT_LABEL = "import_label"
 CONF_IMPORT_LABELS = "import_labels"

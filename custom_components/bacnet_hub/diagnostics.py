@@ -1,4 +1,4 @@
-"""Diagnostics download: request throttle, reader and poller per device,
+"""Diagnostics download: network mode, request throttle, reader and poller per device,
 update state per point.
 
 Addresses stay out: devices appear under their client id (device instance),
@@ -133,7 +133,9 @@ async def async_get_config_entry_diagnostics(
             "poller": None if updates is None else updates.snapshot(),
             "points": device_points,
         }
+    server = hass.data.get(DOMAIN, {}).get("servers", {}).get(entry_id)
     return {
+        "network": None if server is None else server.network_snapshot(),
         "throttle": _throttle(hass, entry_id, _device_keys(points_by_client)),
         "devices": devices,
     }

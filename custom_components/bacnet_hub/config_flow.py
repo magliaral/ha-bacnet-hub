@@ -12,12 +12,15 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import selector as sel
 
 from .const import (
+    CONF_BBMD_ADDRESS,
     CONF_DEBUG_BACPYPES,
     CONF_DEVICE_DESCRIPTION,
     CONF_DEVICE_NAME,
+    CONF_FOREIGN_TTL,
     CONF_IMPORT_AREAS,
     CONF_IMPORT_LABEL,
     CONF_IMPORT_LABELS,
+    CONF_NETWORK_MODE,
     CONF_PUBLISH_MODE,
     CONF_WRITE_PRIORITY,
     DEFAULT_BACNET_DEVICE_DESCRIPTION,
@@ -27,10 +30,16 @@ from .const import (
     DEFAULT_IMPORT_LABEL_NAME,
     DEFAULT_WRITE_PRIORITY,
     DOMAIN,
+    MAX_FOREIGN_TTL,
+    MIN_FOREIGN_TTL,
+    NETWORK_MODE_FOREIGN,
+    NETWORK_MODE_LOCAL,
+    NETWORK_MODES,
     PUBLISH_MODE_LABELS,
     WRITE_PRIORITY_OPTIONS,
 )
 from .discovery import label_choices
+from .helpers.bacnet import foreign_device_settings, normalize_bbmd_address
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -438,6 +447,14 @@ class BacnetHubOptionsFlow(OptionsFlow):
         )
         if current_write_priority not in WRITE_PRIORITY_OPTIONS:
             current_write_priority = DEFAULT_WRITE_PRIORITY
+        # Defaults follow what the server runs with, including hand-set
+        # "foreign"/"ttl" keys of older versions.
+        current_bbmd, current_ttl = foreign_device_settings(
+            {**(self._entry.data or {}), **self._opts}
+        )
+        current_network_mode = NETWORK_MODE_FOREIGN if current_bbmd else NETWORK_MODE_LOCAL
+        current_bbmd_text = current_bbmd or str(self._opts.get(CONF_BBMD_ADDRESS) or "")
+        current_ttl = max(MIN_FOREIGN_TTL, current_ttl)
 
         default_label_id = await _async_ensure_default_label(self.hass)
         label_options = label_choices(self.hass)
@@ -485,12 +502,26 @@ class BacnetHubOptionsFlow(OptionsFlow):
             if write_priority not in WRITE_PRIORITY_OPTIONS:
                 errors[CONF_WRITE_PRIORITY] = "invalid_write_priority"
 
+            network_mode = str(user_input.get(CONF_NETWORK_MODE) or NETWORK_MODE_LOCAL)
+            if network_mode not in NETWORK_MODES:
+                network_mode = NETWORK_MODE_LOCAL
+            bbmd_text = str(user_input.get(CONF_BBMD_ADDRESS) or "").strip()
+            bbmd_address = normalize_bbmd_address(bbmd_text)
+            if (bbmd_text or network_mode == NETWORK_MODE_FOREIGN) and bbmd_address is None:
+                errors[CONF_BBMD_ADDRESS] = "invalid_bbmd_address"
+            foreign_ttl = _as_int(user_input.get(CONF_FOREIGN_TTL), current_ttl)
+            if not MIN_FOREIGN_TTL <= foreign_ttl <= MAX_FOREIGN_TTL:
+                errors[CONF_FOREIGN_TTL] = "invalid_foreign_ttl"
+
             if not errors:
                 self._opts["instance"] = inst
                 self._opts["address"] = addr
                 self._opts[CONF_DEVICE_NAME] = object_name
                 self._opts[CONF_DEVICE_DESCRIPTION] = device_description
                 self._opts[CONF_WRITE_PRIORITY] = write_priority
+                self._opts[CONF_NETWORK_MODE] = network_mode
+                self._opts[CONF_BBMD_ADDRESS] = bbmd_address or ""
+                self._opts[CONF_FOREIGN_TTL] = foreign_ttl
                 self._opts[CONF_DEBUG_BACPYPES] = bool(
                     user_input.get(CONF_DEBUG_BACPYPES, False)
                 )
@@ -508,6 +539,27 @@ class BacnetHubOptionsFlow(OptionsFlow):
                 ),
                 vol.Required("address", default=current_address): sel.TextSelector(
                     sel.TextSelectorConfig(multiline=False, type=sel.TextSelectorType.TEXT)
+                ),
+                vol.Required(CONF_NETWORK_MODE, default=current_network_mode): sel.SelectSelector(
+                    sel.SelectSelectorConfig(
+                        options=NETWORK_MODES,
+                        mode=sel.SelectSelectorMode.DROPDOWN,
+                        translation_key=CONF_NETWORK_MODE,
+                    )
+                ),
+                vol.Optional(
+                    CONF_BBMD_ADDRESS, description={"suggested_value": current_bbmd_text}
+                ): sel.TextSelector(
+                    sel.TextSelectorConfig(multiline=False, type=sel.TextSelectorType.TEXT)
+                ),
+                vol.Required(CONF_FOREIGN_TTL, default=current_ttl): sel.NumberSelector(
+                    sel.NumberSelectorConfig(
+                        min=MIN_FOREIGN_TTL,
+                        max=MAX_FOREIGN_TTL,
+                        step=1,
+                        mode=sel.NumberSelectorMode.BOX,
+                        unit_of_measurement="s",
+                    )
                 ),
                 vol.Required(CONF_DEVICE_NAME, default=current_object_name): sel.TextSelector(
                     sel.TextSelectorConfig(multiline=False, type=sel.TextSelectorType.TEXT)

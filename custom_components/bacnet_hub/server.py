@@ -10,7 +10,7 @@ from typing import Any, Dict, Iterable, Optional
 
 from bacpypes3.app import Application
 from bacpypes3.errors import ExecutionError
-from bacpypes3.pdu import Address
+from bacpypes3.pdu import Address, IPv4Address
 from bacpypes3.vendor import get_vendor_info
 from bacpypes3.object import ObjectType, PropertyIdentifier
 from bacpypes3.basetypes import IPMode, HostNPort, BDTEntry
@@ -23,24 +23,31 @@ from bacpypes3.apdu import (
     UnconfirmedCOVNotificationRequest,
     WritePropertyRequest,
 )
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 
+from .client_runtime import _client_rescan_signal
 from .helpers.tasks import cancel_tasks, create_logged_task
 from .helpers.versions import get_integration_version, get_bacpypes3_version
 from .helpers.bacnet import (
+    configured_bbmd_address,
     device_instance_from_identifier as _device_instance_from_identifier,
+    foreign_device_settings,
     prefix_to_netmask as _prefix_to_netmask,
 )
 from .publisher import BacnetPublisher
+from .protocol.foreign import ForeignRegistration, RegistrationState
 from .protocol.reads import DeviceReader
 from .protocol.throttle import PeerThrottle
 from .protocol.values import parse_device_status
 from .const import (
     CONF_DEVICE_DESCRIPTION,
     CONF_DEVICE_NAME,
+    CONF_NETWORK_MODE,
     DEFAULT_BACNET_DEVICE_DESCRIPTION,
     DEFAULT_BACNET_OBJECT_NAME,
     DOMAIN,
+    NETWORK_MODE_FOREIGN,
     client_iam_signal,
 )
 
@@ -92,6 +99,14 @@ _BIND_INITIAL_DELAY = 0.2
 _BIND_BACKOFF = 1.5
 # bind() errors of a port another socket holds (Linux/macOS, Windows)
 PORT_IN_USE_ERRNOS = frozenset({errno.EADDRINUSE, 10048})
+
+# How often the foreign device registration status is checked; reading it
+# costs nothing, and a refusal stops the link layer's 5 s resending.
+FOREIGN_CHECK_SECONDS = 5.0
+
+
+def foreign_issue_id(entry_id: str) -> str:
+    return f"foreign_registration_refused_{entry_id}"
 
 _ADDR_RE = re.compile(
     r"^\s*(?P<ip>(\d{1,3}\.){3}\d{1,3})"
@@ -409,9 +424,11 @@ class BacnetHubServer:
             or DEFAULT_BACNET_OBJECT_NAME
         )
         self.instance: int = int(self.cfg.get("instance", 8123))
-        self.foreign: Optional[str] = self.cfg.get("foreign")
-        self.ttl: int = int(self.cfg.get("ttl", 30))
-        self.bbmd = self.cfg.get("bbmd")
+        # Foreign device registration from the device settings; hand-set
+        # keys of older versions apply until those are saved. BBMD mode is
+        # only reachable through a hand-set "bbmd" key.
+        self.foreign, self.ttl = foreign_device_settings(self.cfg)
+        self.bbmd = self.cfg.get("bbmd") if self.foreign is None else None
 
         # Device metadata
         self.vendor_identifier: int = 999
@@ -454,6 +471,8 @@ class BacnetHubServer:
         self.network_port_object: Any | None = None
         self._kick_iam_task: asyncio.Task | None = None
         self._iam_last_seen: dict[tuple[int, str], float] = {}
+        self.foreign_registration: ForeignRegistration | None = None
+        self._foreign_watch_task: asyncio.Task | None = None
 
     async def start(self) -> None:
         switched = set_bacpypes_debug(self.debug_bacpypes)
@@ -526,16 +545,27 @@ class BacnetHubServer:
             f"OBJECT_NETWORK_PORT:{self.network_port_instance}"
         )
 
-        # Foreign device?
+        if self.foreign is None and (
+            str(configured_bbmd_address(self.cfg) or "").strip()
+            or self.cfg.get(CONF_NETWORK_MODE) == NETWORK_MODE_FOREIGN
+        ):
+            _LOGGER.warning(
+                "The configured BBMD address is no IPv4 address with optional port; "
+                "the hub runs without foreign device registration"
+            )
+
+        # Foreign device: bacpypes3 registers with the BBMD when the
+        # application is created.
         if self.foreign is not None:
             network_port_object.bacnetIPMode = IPMode.foreign
             network_port_object.fdBBMDAddress = HostNPort(self.foreign)
             network_port_object.fdSubscriptionLifetime = int(self.ttl)
 
         # BBMD?
-        if self.bbmd is not None:
+        elif self.bbmd is not None:
             network_port_object.bacnetIPMode = IPMode.bbmd
             network_port_object.bbmdAcceptFDRegistrations = True
+            network_port_object.bbmdForeignDeviceTable = []
             bbmd_list: Iterable[str] = self.bbmd if isinstance(self.bbmd, (list, tuple)) else [self.bbmd]
             network_port_object.bbmdBroadcastDistributionTable = [BDTEntry(addr) for addr in bbmd_list]
 
@@ -543,6 +573,20 @@ class BacnetHubServer:
         self.app = HubApp.from_object_list([device_object, network_port_object])
         self.app.local_device_instance = int(self.instance)
         self.app.on_i_am = self._on_remote_i_am
+
+        if self.foreign is not None:
+            self.foreign_registration = ForeignRegistration(
+                self.app.link_layers[network_port_object.objectIdentifier],
+                IPv4Address(self.foreign),
+                self.ttl,
+                on_change=self._on_foreign_registration,
+            )
+            self._foreign_watch_task = create_logged_task(
+                self.hass,
+                self._watch_foreign_registration(self.foreign_registration),
+                logger=_LOGGER,
+                message="Foreign device registration watch",
+            )
 
         _LOGGER.info("BACnet Hub started on %s", self.address_str)
 
@@ -571,6 +615,61 @@ class BacnetHubServer:
             return
         except Exception as e:
             _LOGGER.debug("I-Am failed: %s", e, exc_info=True)
+
+    async def _watch_foreign_registration(self, registration: ForeignRegistration) -> None:
+        while True:
+            await asyncio.sleep(FOREIGN_CHECK_SECONDS)
+            try:
+                registration.check()
+            except Exception as err:
+                # Keep watching: a later check may succeed.
+                _LOGGER.warning(
+                    "Checking the foreign device registration failed (%s)", type(err).__name__
+                )
+                _LOGGER.debug("Foreign device registration check failed", exc_info=True)
+
+    def _on_foreign_registration(self, state: RegistrationState) -> None:
+        registration = self.foreign_registration
+        issue_id = foreign_issue_id(self.entry_id)
+        if state is RegistrationState.REGISTERED:
+            ir.async_delete_issue(self.hass, DOMAIN, issue_id)
+            _LOGGER.info("Registered as foreign device with the BBMD (TTL %d s)", self.ttl)
+            # Broadcasts reach the remote networks only from now on: announce
+            # the hub and look for devices again.
+            if self.app is not None and self.kick_iam:
+                self.app.i_am()
+            async_dispatcher_send(self.hass, _client_rescan_signal(self.entry_id), {})
+        elif state is RegistrationState.REFUSED and registration is not None:
+            code = f"0x{registration.result_code or 0:04X}"
+            _LOGGER.warning(
+                "The BBMD refused the foreign device registration (result code %s); "
+                "retrying with growing pauses",
+                code,
+            )
+            ir.async_create_issue(
+                self.hass,
+                DOMAIN,
+                issue_id,
+                is_fixable=False,
+                is_persistent=False,
+                severity=ir.IssueSeverity.ERROR,
+                translation_key="foreign_registration_refused",
+                translation_placeholders={"code": code},
+            )
+        elif state is RegistrationState.EXPIRED:
+            _LOGGER.warning(
+                "The foreign device registration with the BBMD expired; registering again"
+            )
+
+    def network_snapshot(self) -> dict[str, Any]:
+        """Network mode for the diagnostics, without addresses."""
+        if self.foreign is not None:
+            registration = self.foreign_registration
+            return {
+                "mode": "foreign",
+                "registration": None if registration is None else registration.snapshot(),
+            }
+        return {"mode": "bbmd" if self.bbmd is not None else "local"}
 
     async def _on_remote_i_am(self, instance: int, source: str) -> None:
         remote_instance = int(instance)
@@ -614,6 +713,17 @@ class BacnetHubServer:
             except Exception:
                 _LOGGER.debug("Publisher stop failed", exc_info=True)
             self.publisher = None
+
+        if self._foreign_watch_task is not None:
+            self._foreign_watch_task.cancel()
+            self._foreign_watch_task = None
+        if self.foreign_registration is not None:
+            try:
+                await self.foreign_registration.stop()
+            except Exception:
+                _LOGGER.debug("Foreign device deregistration failed", exc_info=True)
+            self.foreign_registration = None
+            ir.async_delete_issue(self.hass, DOMAIN, foreign_issue_id(self.entry_id))
 
         if self.app:
             try:
