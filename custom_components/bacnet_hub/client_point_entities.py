@@ -10,7 +10,7 @@ from typing import Any, Callable
 from bacpypes3.apdu import ErrorRejectAbortNack
 from bacpypes3.primitivedata import ObjectIdentifier
 from homeassistant.components.binary_sensor import BinarySensorEntity
-from homeassistant.components.number import NumberEntity, NumberMode
+from homeassistant.components.number import NumberDeviceClass, NumberEntity, NumberMode
 from homeassistant.components.select import SelectEntity
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity, SensorStateClass
 from homeassistant.components.switch import SwitchEntity
@@ -36,7 +36,7 @@ from .protocol.poller import CONTROL_POLL_SECONDS, POLL_SECONDS, Stream
 from .protocol.reads import device_reader, property_name
 from .protocol.throttle import PeerSilentError, RequestClass, request_class
 from .protocol.values import parse_priority_array, parse_status_flag_names
-from .units import ha_unit, sensor_device_class
+from .units import number_device_class, point_unit, sensor_state_class
 from .client_runtime import (
     CLIENT_COV_IAM_REFRESH_MIN_SECONDS,
     CLIENT_COV_LEASE_JITTER_SECONDS,
@@ -1105,12 +1105,13 @@ class BacnetClientPointSensor(BacnetClientPointEntityBase, SensorEntity):
         self._attr_extra_state_attributes: dict[str, Any] = {}
 
     def _apply_point_state(self, point: dict[str, Any]) -> None:
-        self._attr_native_unit_of_measurement = ha_unit(point.get("unit"))
-        self._attr_device_class = sensor_device_class(self._attr_native_unit_of_measurement)
+        unit = point_unit(point.get("unit"))
+        self._attr_native_unit_of_measurement = unit.unit
+        self._attr_device_class = unit.device_class
         native_value = _point_native_value_from_payload(point)
         self._attr_state_class = None
         if str(point.get("type_slug") or "") in {"ai", "ao", "av"} and isinstance(native_value, (int, float)):
-            self._attr_state_class = SensorStateClass.MEASUREMENT
+            self._attr_state_class = sensor_state_class(unit.device_class)
         self._attr_native_value = native_value
 
 
@@ -1160,11 +1161,12 @@ class BacnetClientPointNumber(BacnetClientPointEntityBase, NumberEntity):
         )
         self._attr_native_value: float | None = None
         self._attr_native_unit_of_measurement: str | None = None
-        self._attr_device_class: SensorDeviceClass | None = None
+        self._attr_device_class: NumberDeviceClass | None = None
 
     def _apply_point_state(self, point: dict[str, Any]) -> None:
-        self._attr_native_unit_of_measurement = ha_unit(point.get("unit"))
-        self._attr_device_class = sensor_device_class(self._attr_native_unit_of_measurement)
+        unit = point_unit(point.get("unit"))
+        self._attr_native_unit_of_measurement = unit.unit
+        self._attr_device_class = number_device_class(unit)
         value = point.get("present_value")
         try:
             self._attr_native_value = round(float(value), 1) if value is not None else None

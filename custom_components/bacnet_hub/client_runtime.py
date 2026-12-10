@@ -48,7 +48,6 @@ from .protocol.values import (
     parse_status_flag_names,
     parse_status_flags,
 )
-from .units import ha_unit
 
 HUB_DIAGNOSTIC_FIELDS: list[tuple[str, str]] = [
     ("description", "Description"),
@@ -1497,7 +1496,7 @@ def _point_payload(
         "object_name": _safe_text(values.get("objectName")) or f"{canonical_type} {int(object_instance)}",
         "description": _safe_text(values.get("description")),
         "present_value": values.get("presentValue"),
-        "unit": ha_unit(values.get("units")),
+        "unit": _safe_text(values.get("units")),
         "status_flags": parse_status_flag_names(values.get("statusFlags")),
         "min_pres_value": _to_float(values.get("minPresValue")),
         "max_pres_value": _to_float(values.get("maxPresValue")),
