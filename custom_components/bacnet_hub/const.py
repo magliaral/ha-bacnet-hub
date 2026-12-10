@@ -19,6 +19,11 @@ POINT_MISSING_KEY = "_object_missing"
 # Point-cache flag and reason: the point's entity is unavailable.
 POINT_UNAVAILABLE_KEY = "_cov_unavailable"
 POINT_UNAVAILABLE_REASON_KEY = "_cov_unavailable_reason"
+# Per-point settings chosen in the options flow (see point_overrides): kept
+# in the entry options under CONF_POINT_OVERRIDES, copied into the point
+# cache under POINT_OVERRIDES_KEY by the import.
+CONF_POINT_OVERRIDES = "point_overrides"
+POINT_OVERRIDES_KEY = "_overrides"
 DEFAULT_BACNET_OBJECT_NAME = "HA-BACnet-Hub"
 DEFAULT_BACNET_DEVICE_DESCRIPTION = "BACnet Hub - Home Assistant Custom Integration"
 

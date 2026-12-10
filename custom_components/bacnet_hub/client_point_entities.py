@@ -11,6 +11,7 @@ from bacpypes3.apdu import ErrorRejectAbortNack
 from bacpypes3.primitivedata import ObjectIdentifier
 from homeassistant.components.binary_sensor import BinarySensorEntity
 from homeassistant.components.number import NumberDeviceClass, NumberEntity, NumberMode
+from homeassistant.components.number.const import DEFAULT_MAX_VALUE, DEFAULT_MIN_VALUE
 from homeassistant.components.select import SelectEntity
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity, SensorStateClass
 from homeassistant.components.switch import SwitchEntity
@@ -31,6 +32,7 @@ from .const import (
     POINT_UNAVAILABLE_REASON_KEY,
 )
 from .helpers.tasks import create_logged_task
+from .point_overrides import STATE_CLASS, point_cov_enabled, point_overrides
 from .protocol.errors import FailureKind, classify
 from .protocol.poller import CONTROL_POLL_SECONDS, POLL_SECONDS, Stream
 from .protocol.reads import device_reader, property_name
@@ -66,6 +68,7 @@ from .client_runtime import (
     _point_state_attributes,
     _point_unique_id,
     _point_updates,
+    _point_writes_relinquish_default,
     _safe_text,
     _to_float,
     _to_int,
@@ -80,6 +83,7 @@ from .client_runtime import (
     _open_cov_property_subscription,
     _open_cov_subscription_context,
     _write_client_point_present_value,
+    _write_client_point_property,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -351,7 +355,25 @@ class BacnetClientPointBase:
         )
 
     async def _async_write_present_value(self, value: Any) -> None:
+        """Write a value set on the entity; to relinquishDefault when the
+        point settings say so."""
+        if _point_writes_relinquish_default(self._get_point()):
+            await self._async_write_relinquish_default(value)
+            return
         await self._async_write_point(value, optimistic=True)
+
+    async def _async_write_relinquish_default(self, value: Any) -> None:
+        """Write relinquishDefault, without a priority: the value the object
+        takes once no priority slot is commanded. presentValue changes only
+        then, so the cache waits for the read-back."""
+        app, address, object_type, object_instance = self._resolve_write_target(
+            self._get_point()
+        )
+        await _write_client_point_property(
+            app, address, object_type, object_instance, "relinquishDefault", value
+        )
+        self._start_readback(app, address, object_type, object_instance)
+        _LOGGER.debug("Wrote relinquishDefault for %s", self._point_key)
 
     async def async_set_out_of_service(self, enabled: bool) -> None:
         """Write outOfService to the device and refresh the cached status.
@@ -470,6 +492,8 @@ class BacnetClientPointEntityBase(BacnetClientPointBase):
             _safe_text(self._get_point().get("object_type")) or "",
             self._async_reregister_cov,
         )
+        if not point_cov_enabled(self._get_point()):
+            self._updates.switch_cov_off(self._point_key)
         self._sync_poll()
         # Subscribe in the background: a network round trip per entity must
         # not delay platform setup (and thereby the HA bootstrap).
@@ -533,8 +557,8 @@ class BacnetClientPointEntityBase(BacnetClientPointBase):
 
     @property
     def update_mode(self) -> str:
-        """cov, poll (the device declined COV) or none (not subscribed yet or
-        retrying)."""
+        """cov, poll (the device declined COV, or COV is off in the point
+        settings) or none (not subscribed yet or retrying)."""
         if self._updates is not None and self._updates.in_poll_mode(self._point_key):
             return "poll"
         return "cov" if self._cov_registered else "none"
@@ -798,6 +822,10 @@ class BacnetClientPointEntityBase(BacnetClientPointBase):
             self._set_client_points_unavailable(True, reason="object_missing")
             if self._updates is not None:
                 self._updates.cov_result(self._point_key, FailureKind.MISSING)
+            return
+        if not point_cov_enabled(point):
+            # COV is off in the point settings: the poller reads the point.
+            self._cov_registered = False
             return
         now = time.monotonic()
         target = (str(address), str(object_identifier))
@@ -1147,7 +1175,9 @@ class BacnetClientPointSensor(BacnetClientPointEntityBase, SensorEntity):
         native_value = _point_native_value_from_payload(point)
         self._attr_state_class = None
         if str(point.get("type_slug") or "") in {"ai", "ao", "av"} and isinstance(native_value, (int, float)):
-            self._attr_state_class = sensor_state_class(unit.device_class)
+            self._attr_state_class = sensor_state_class(
+                unit.device_class, point_overrides(point).get(STATE_CLASS)
+            )
         self._attr_native_value = native_value
 
     def _apply_multi_state(self, point: dict[str, Any]) -> None:
@@ -1222,12 +1252,15 @@ class BacnetClientPointNumber(BacnetClientPointEntityBase, NumberEntity):
         except Exception:
             self._attr_native_value = None
         # Limits and step from the device; HA's defaults (0..100, 0.1) apply
-        # when the object does not report them.
+        # when the object does not report them, also after it stopped.
         low = _to_float(point.get("min_pres_value"))
         high = _to_float(point.get("max_pres_value"))
         if low is not None and high is not None and low < high:
             self._attr_native_min_value = low
             self._attr_native_max_value = high
+        else:
+            self._attr_native_min_value = DEFAULT_MIN_VALUE
+            self._attr_native_max_value = DEFAULT_MAX_VALUE
         resolution = _to_float(point.get("resolution"))
         self._attr_native_step = resolution if resolution and resolution > 0 else 0.1
 

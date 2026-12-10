@@ -19,6 +19,13 @@
   },
   "options": {
     "step": {
+      "init": {
+        "title": "BACnet Hub Optionen",
+        "menu_options": {
+          "device": "Einstellungen",
+          "points": "Punkte anpassen"
+        }
+      },
       "device": {
         "title": "Geräteeinstellungen",
         "description": "Lokale BACnet-Geräteparameter konfigurieren.",
@@ -46,6 +53,44 @@
         "data": {
           "import_labels": "Labels"
         }
+      },
+      "points": {
+        "title": "Punkte anpassen",
+        "description": "Gerät wählen, dessen Punkte angepasst werden sollen.",
+        "data": {
+          "device": "Gerät"
+        }
+      },
+      "point_select": {
+        "title": "Punkte anpassen",
+        "description": "Punkte von {device}. Angepasste Punkte sind mit ✎ markiert.",
+        "data": {
+          "point": "Punkt"
+        }
+      },
+      "point": {
+        "title": "Punkteinstellungen",
+        "description": "{point}. Gespeichert werden nur Einstellungen, die vom Standard abweichen. Eine andere Plattform ändert den Domain-Teil der Entity-ID (zum Beispiel number. → sensor.); Name, Bereich und Labels werden übernommen, Verlauf und Statistik bleiben bei der alten Entity-ID.",
+        "data": {
+          "platform": "Plattform",
+          "cov": "COV verwenden",
+          "state_class": "State-Class",
+          "write_target": "Schreibziel"
+        },
+        "data_description": {
+          "platform": "Nur lesen zeigt den Punkt ohne Schreibzugriff aus Home Assistant; Services wie Release funktionieren weiter.",
+          "cov": "Aus: Der Punkt wird nicht abonniert, sondern alle 5 Minuten gelesen.",
+          "state_class": "Nur für Sensoren. Automatisch richtet sich nach der Einheit.",
+          "write_target": "Present Value: schreibt mit der eingestellten Priorität. Relinquish Default: schreibt den Wert, den das Objekt annimmt, solange keine Priorität aktiv ist; viele Geräte speichern ihn dauerhaft, daher nicht häufig schreiben."
+        }
+      },
+      "point_done": {
+        "title": "Punkteinstellungen",
+        "menu_options": {
+          "point_select": "Weiteren Punkt anpassen",
+          "points": "Anderes Gerät wählen",
+          "points_save": "Speichern und schließen"
+        }
       }
     },
     "error": {
@@ -53,6 +98,9 @@
       "invalid_write_priority": "Bitte eine Schreibpriorität zwischen 8 und 16 wählen.",
       "invalid_bbmd_address": "Ungültige BBMD-Adresse. Erlaubtes Format: IPv4-Adresse[:Port], zum Beispiel 192.168.10.1:47808.",
       "invalid_foreign_ttl": "Bitte eine Gültigkeit zwischen 30 und 65535 Sekunden eingeben."
+    },
+    "abort": {
+      "no_points": "Noch keine importierten Punkte. Der Hub muss laufen und Geräte gefunden haben."
     }
   },
   "services": {
@@ -171,6 +219,9 @@
     },
     "read_not_decodable": {
       "message": "{target}: Die Antwort lässt sich nicht dekodieren ({reason})"
+    },
+    "metadata_not_read": {
+      "message": "{device}: Das Gerät hat auf das Lesen der Metadaten nicht geantwortet"
     }
   },
   "entity": {
@@ -191,6 +242,11 @@
       "polled_points": {
         "name": "Gepollte Punkte"
       }
+    },
+    "button": {
+      "refresh_metadata": {
+        "name": "Metadaten aktualisieren"
+      }
     }
   },
   "selector": {
@@ -198,6 +254,30 @@
       "options": {
         "local": "Lokal",
         "foreign": "Foreign Device (BBMD)"
+      }
+    },
+    "point_platform": {
+      "options": {
+        "sensor": "Sensor (nur lesen)",
+        "binary_sensor": "Binärsensor (nur lesen)",
+        "number": "Zahl",
+        "switch": "Schalter",
+        "select": "Auswahl"
+      }
+    },
+    "point_state_class": {
+      "options": {
+        "auto": "Automatisch",
+        "none": "Keine",
+        "measurement": "Messwert",
+        "total": "Summe",
+        "total_increasing": "Zählerstand (steigend)"
+      }
+    },
+    "point_write_target": {
+      "options": {
+        "present_value": "Present Value (Priorität)",
+        "relinquish_default": "Relinquish Default"
       }
     }
   },

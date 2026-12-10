@@ -13,6 +13,9 @@ declines (no resources, not supported, refused) is read every
 subscribes the polled points again, one at a time, as soon as the device
 accepts; nothing limits the number of points.
 
+Points whose COV the user switched off in their settings are polled the
+same way, but never subscribed and never probed.
+
 Read-backs after writes and the priorityArray reconciliation after a COV
 presentValue change do not wait for a cycle; the entities send them as
 interactive requests.
@@ -127,6 +130,8 @@ class ClientPointUpdates:
         # COV fallback: polled points by the device's refusal, in the order
         # the probe tries them
         self._polled: dict[str, FailureKind] = {}
+        # Points with COV switched off in their settings
+        self._cov_off: set[str] = set()
         self._slots = asyncio.Semaphore(SUBSCRIBE_SLOTS)
         self._accepted_types: set[str] = set()
         self._unsupported_types: Counter[str] = Counter()
@@ -152,6 +157,7 @@ class ClientPointUpdates:
     def unregister(self, point_key: str) -> None:
         self._points.pop(point_key, None)
         self._types.pop(point_key, None)
+        self._cov_off.discard(point_key)
         self._poller.cancel(point_key)
         # Removed without a log line; the next one counts without it.
         self._polled.pop(point_key, None)
@@ -186,6 +192,7 @@ class ClientPointUpdates:
         return {
             **self._poller.snapshot(),
             "cov_declined": dict(Counter(COV_REFUSALS[kind] for kind in self._polled.values())),
+            "cov_off": len(self._cov_off),
             "cov_accepted_types": sorted(self._accepted_types),
             "cov_full": self._full,
             "probe_delay_seconds": int(self._probe_delay),
@@ -207,8 +214,14 @@ class ClientPointUpdates:
     # ----- COV fallback
 
     def in_poll_mode(self, point_key: str) -> bool:
-        """The device declined the point's subscription; it is polled."""
-        return point_key in self._polled
+        """The point is polled: the device declined its subscription, or its
+        COV is switched off."""
+        return point_key in self._polled or point_key in self._cov_off
+
+    def switch_cov_off(self, point_key: str) -> None:
+        """Poll a registered point for good: COV is off in its settings."""
+        if point_key in self._points:
+            self._cov_off.add(point_key)
 
     @contextlib.asynccontextmanager
     async def subscribe_slot(self, point_key: str) -> AsyncIterator[FailureKind | None]:
@@ -424,7 +437,7 @@ class ClientPointUpdates:
                 continue
             updated = {**point, **_point_updates(values)}
             if (
-                point_key in self._polled
+                self.in_poll_mode(point_key)
                 and "presentValue" in values
                 and not point.get(POINT_MISSING_KEY)
             ):

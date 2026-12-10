@@ -148,3 +148,13 @@ async def test_invalid_network_settings_are_refused(network, field, error) -> No
     assert result["type"] == "form"
     assert result["errors"] == {field: error}
     assert "network_mode" not in flow._opts
+
+
+async def test_device_settings_keep_the_point_settings() -> None:
+    settings = {"5:bo_1": {"cov": False}}
+    flow = _flow(options={"point_overrides": settings})
+
+    result = await flow.async_step_device(_submit(network_mode="local"))
+
+    assert result is NEXT_STEP
+    assert flow._opts["point_overrides"] == settings

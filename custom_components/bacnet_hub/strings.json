@@ -19,6 +19,13 @@
   },
   "options": {
     "step": {
+      "init": {
+        "title": "BACnet Hub options",
+        "menu_options": {
+          "device": "Settings",
+          "points": "Customize points"
+        }
+      },
       "device": {
         "title": "Device settings",
         "description": "Configure local BACnet device parameters.",
@@ -46,6 +53,44 @@
         "data": {
           "import_labels": "Labels"
         }
+      },
+      "points": {
+        "title": "Customize points",
+        "description": "Choose the device whose points you want to customize.",
+        "data": {
+          "device": "Device"
+        }
+      },
+      "point_select": {
+        "title": "Customize points",
+        "description": "Points of {device}. Customized points are marked with ✎.",
+        "data": {
+          "point": "Point"
+        }
+      },
+      "point": {
+        "title": "Point settings",
+        "description": "{point}. Only settings that differ from the defaults are stored. A different platform changes the domain part of the entity ID (for example number. → sensor.); name, area and labels are carried over, history and statistics stay with the old entity ID.",
+        "data": {
+          "platform": "Platform",
+          "cov": "Use COV",
+          "state_class": "State class",
+          "write_target": "Write target"
+        },
+        "data_description": {
+          "platform": "Read-only shows the point without write access from Home Assistant; services such as release keep working.",
+          "cov": "Off: the point is not subscribed and is read every 5 minutes instead.",
+          "state_class": "Only for sensors. Automatic follows the unit.",
+          "write_target": "Present value: writes at the configured priority. Relinquish default: writes the value the object takes once no priority is commanded; many devices store it permanently, so do not write it often."
+        }
+      },
+      "point_done": {
+        "title": "Point settings",
+        "menu_options": {
+          "point_select": "Customize another point",
+          "points": "Choose another device",
+          "points_save": "Save and close"
+        }
       }
     },
     "error": {
@@ -53,6 +98,9 @@
       "invalid_write_priority": "Please choose a write priority between 8 and 16.",
       "invalid_bbmd_address": "Invalid BBMD address. Allowed format: IPv4 address[:port], for example 192.168.10.1:47808.",
       "invalid_foreign_ttl": "Please enter a lifetime between 30 and 65535 seconds."
+    },
+    "abort": {
+      "no_points": "No imported points yet. The hub has to be running and have found devices."
     }
   },
   "services": {
@@ -171,6 +219,9 @@
     },
     "read_not_decodable": {
       "message": "{target}: the answer cannot be decoded ({reason})"
+    },
+    "metadata_not_read": {
+      "message": "{device}: the device did not answer the metadata read"
     }
   },
   "entity": {
@@ -191,6 +242,11 @@
       "polled_points": {
         "name": "Polled points"
       }
+    },
+    "button": {
+      "refresh_metadata": {
+        "name": "Refresh metadata"
+      }
     }
   },
   "selector": {
@@ -198,6 +254,30 @@
       "options": {
         "local": "Local",
         "foreign": "Foreign device (BBMD)"
+      }
+    },
+    "point_platform": {
+      "options": {
+        "sensor": "Sensor (read-only)",
+        "binary_sensor": "Binary sensor (read-only)",
+        "number": "Number",
+        "switch": "Switch",
+        "select": "Select"
+      }
+    },
+    "point_state_class": {
+      "options": {
+        "auto": "Automatic",
+        "none": "None",
+        "measurement": "Measurement",
+        "total": "Total",
+        "total_increasing": "Total increasing (meter)"
+      }
+    },
+    "point_write_target": {
+      "options": {
+        "present_value": "Present value (priority)",
+        "relinquish_default": "Relinquish default"
       }
     }
   },

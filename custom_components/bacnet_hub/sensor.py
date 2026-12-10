@@ -30,6 +30,8 @@ from .device_health import (
     setup_device_entities,
 )
 from .helpers.tasks import create_logged_task
+from .metadata import KEY_METADATA_SYNC, MetadataSync
+from .point_overrides import apply_overrides, entry_overrides
 from .protocol.reads import device_reader
 from .protocol.throttle import PeerSilentError
 from .sensor_entities import (
@@ -162,6 +164,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
         import_retry_unsubs.clear()
 
     entry.async_on_unload(_cancel_import_retries)
+
+    metadata = MetadataSync(hass, entry.entry_id)
+    data.setdefault(KEY_METADATA_SYNC, {})[entry.entry_id] = metadata
+    entry.async_on_unload(metadata.stop)
 
     def _schedule_import_retry(instance: int, err: BaseException) -> None:
         """Retry a transiently failed point import with backoff per device."""
@@ -372,6 +378,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
 
         if database_revision is not None and len(payload) == read_candidates:
             imported_database_revision[instance] = database_revision
+        apply_overrides(payload, instance, entry_overrides(entry.options))
 
         if not payload:
             if stopped is not None:
@@ -391,6 +398,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
         )
 
         _client_points_set(hass, entry.entry_id, client_id, payload)
+        metadata.device_imported(client_id)
         async_dispatcher_send(hass, _client_points_signal(entry.entry_id, client_id))
         async_dispatcher_send(hass, _entry_points_signal(entry.entry_id), {"client_id": client_id})
         entities = _client_point_entities(

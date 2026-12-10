@@ -1,5 +1,5 @@
-"""Diagnostics download: network mode, request throttle, reader and poller per device,
-update state per point.
+"""Diagnostics download: network mode, request throttle, reader, poller and
+metadata runs per device, update state and settings per point.
 
 Addresses stay out: devices appear under their client id (device instance),
 the throttle of a destination that is no known device under a counter.
@@ -27,6 +27,8 @@ from .const import (
     POINT_UNAVAILABLE_KEY,
     POINT_UNAVAILABLE_REASON_KEY,
 )
+from .metadata import metadata_sync
+from .point_overrides import point_overrides
 from .protocol.poller import Stream
 
 
@@ -103,6 +105,7 @@ async def async_get_config_entry_diagnostics(
         if getattr(entity, "_entry_id", None) == entry_id
     }
     pollers = entry_client_updates(hass, entry_id)
+    metadata = metadata_sync(hass, entry_id)
     devices: dict[str, Any] = {}
     for client_id, points in sorted(points_by_client.items()):
         updates = pollers.get(str(client_id))
@@ -122,6 +125,9 @@ async def async_get_config_entry_diagnostics(
                 else updates.poll_interval(str(point_key), Stream.VALUE),
                 "cov": _cov_state(entity, updates) if entity is not None else None,
             }
+            settings = point_overrides(point)
+            if settings:
+                device_points[str(point_key)]["settings"] = dict(settings)
         devices[str(client_id)] = {
             "object_list_size": _client_cache_get(hass, entry_id, str(client_id)).get(
                 "object_list_size"
@@ -131,6 +137,7 @@ async def async_get_config_entry_diagnostics(
             ),
             "reader": _reader(hass, entry_id, points),
             "poller": None if updates is None else updates.snapshot(),
+            "metadata": None if metadata is None else metadata.snapshot(str(client_id)),
             "points": device_points,
         }
     server = hass.data.get(DOMAIN, {}).get("servers", {}).get(entry_id)

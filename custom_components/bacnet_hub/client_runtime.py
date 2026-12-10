@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import re
 import time
 from datetime import timedelta
@@ -33,6 +34,13 @@ from .const import (
     client_display_name,
 )
 from .helpers.bacnet import device_instance_from_identifier as _device_instance_from_identifier
+from .point_overrides import (
+    PLATFORM,
+    READ_ONLY_PLATFORMS,
+    WRITE_TARGET,
+    WRITE_TARGET_RELINQUISH_DEFAULT,
+    point_overrides,
+)
 from .protocol.errors import FailureKind, classify
 from .protocol.object_list import read_object_list
 from .protocol.reads import device_reader
@@ -140,6 +148,14 @@ def _to_float(value: Any) -> float | None:
         return float(value)
     except Exception:
         return None
+
+
+def _limit_float(value: Any) -> float | None:
+    """minPresValue, maxPresValue or resolution as a float. NaN, which equals
+    nothing, is None like a property the device does not have; infinity
+    stays and means no limit on that side."""
+    number = _to_float(value)
+    return None if number is None or math.isnan(number) else number
 
 
 _TRUE_TEXT = {"true", "1", "active", "on", "yes"}
@@ -644,16 +660,19 @@ def _point_status_attributes(point: dict[str, Any]) -> dict[str, Any]:
 def _point_state_attributes(point: dict[str, Any]) -> dict[str, Any]:
     """All state attributes of a client point entity.
 
-    Priority attributes stay limited to writable points with a priorityArray;
-    the bundled tile feature keys on the presence of ``priority_array``.
+    Priority attributes stay limited to points with a priorityArray whose
+    entity writes to the device; the bundled tile feature keys on the
+    presence of ``priority_array``.
     """
     attrs = _point_status_attributes(point)
-    if _point_is_writable(point):
+    if _point_writes_from_ha(point):
         attrs.update(_point_extra_attributes(point))
     return attrs
 
 
 def _point_is_writable(point: dict[str, Any]) -> bool:
+    """The point type and its priorityArray allow writes from Home Assistant
+    (whatever platform the user chose for it)."""
     type_slug = str(point.get("type_slug") or "").strip().lower()
     if type_slug in {"av", "bv", "mv", "csv"}:
         return True
@@ -714,7 +733,8 @@ def _setup_client_point_platform(
     )
 
 
-def _point_platform(point: dict[str, Any]) -> str:
+def _default_point_platform(point: dict[str, Any]) -> str:
+    """The platform the point type and its priorityArray call for."""
     type_slug = str(point.get("type_slug") or "").strip().lower()
     if type_slug == "csv":
         return "text"
@@ -729,6 +749,39 @@ def _point_platform(point: dict[str, Any]) -> str:
     if type_slug in {"bv", "bo"}:
         return "switch" if _point_is_writable(point) else "binary_sensor"
     return "sensor"
+
+
+# Platforms whose entities write to the device.
+_WRITABLE_PLATFORMS = frozenset({"number", "switch", "select", "text"})
+
+
+def _point_platform_choices(point: dict[str, Any]) -> list[str]:
+    """Platforms the point may be shown on: its default first, then the
+    read-only counterpart of a writable default."""
+    default = _default_point_platform(point)
+    read_only = READ_ONLY_PLATFORMS.get(default)
+    return [default] if read_only is None else [default, read_only]
+
+
+def _point_platform(point: dict[str, Any]) -> str:
+    """Platform of the point's entity: the one chosen in the point settings
+    if the point allows it, otherwise the default."""
+    choices = _point_platform_choices(point)
+    wanted = point_overrides(point).get(PLATFORM)
+    return wanted if wanted in choices else choices[0]
+
+
+def _point_writes_from_ha(point: dict[str, Any]) -> bool:
+    return _point_platform(point) in _WRITABLE_PLATFORMS
+
+
+def _point_writes_relinquish_default(point: dict[str, Any]) -> bool:
+    """The entity writes relinquishDefault instead of presentValue: chosen
+    in the point settings, and only for commandable objects."""
+    return (
+        point_overrides(point).get(WRITE_TARGET) == WRITE_TARGET_RELINQUISH_DEFAULT
+        and _point_is_commandable(point)
+    )
 
 
 _LOGGER = logging.getLogger(__name__)
@@ -759,6 +812,7 @@ _DEVICE_FAILURE_MESSAGES = {
     "read_rejected": "{target}: the device rejected the read ({reason})",
     "read_no_answer": "{target}: the device did not answer the read",
     "read_not_decodable": "{target}: the answer cannot be decoded ({reason})",
+    "metadata_not_read": "{device}: the device did not answer the metadata read",
 }
 
 
@@ -1541,6 +1595,23 @@ async def _read_client_point_payloads(
     return payloads
 
 
+def _state_texts(value: Any) -> list[str] | None:
+    """stateText as a list of texts; None if it was not read."""
+    if isinstance(value, (list, tuple)):
+        return [str(item) for item in value]
+    if value is None or isinstance(value, str):
+        return None
+    try:
+        return [str(item) for item in list(value)]
+    except Exception:
+        return None
+
+
+def _fallback_object_name(object_type: Any, object_instance: Any) -> str:
+    """Name of a point whose objectName was not read."""
+    return f"{object_type} {_to_int(object_instance)}"
+
+
 def _point_payload(
     client_instance: int,
     address: str,
@@ -1549,15 +1620,7 @@ def _point_payload(
     object_instance: int,
     values: dict[str, Any],
 ) -> dict[str, Any]:
-    state_text_value = values.get("stateText")
-    state_text: list[str] | None = None
-    if isinstance(state_text_value, (list, tuple)):
-        state_text = [str(item) for item in state_text_value]
-    elif state_text_value is not None and not isinstance(state_text_value, str):
-        try:
-            state_text = [str(item) for item in list(state_text_value)]
-        except Exception:
-            state_text = None
+    state_text = _state_texts(values.get("stateText"))
     object_identifier = f"{canonical_type},{int(object_instance)}"
     point_key = f"{type_slug}_{int(object_instance)}"
     priority_array = parse_priority_array(values.get("priorityArray"))
@@ -1576,14 +1639,15 @@ def _point_payload(
         "type_slug": type_slug,
         "object_instance": int(object_instance),
         "object_identifier": object_identifier,
-        "object_name": _safe_text(values.get("objectName")) or f"{canonical_type} {int(object_instance)}",
+        "object_name": _safe_text(values.get("objectName"))
+        or _fallback_object_name(canonical_type, object_instance),
         "description": _safe_text(values.get("description")),
         "present_value": values.get("presentValue"),
         "unit": _safe_text(values.get("units")),
         "status_flags": parse_status_flag_names(values.get("statusFlags")),
-        "min_pres_value": _to_float(values.get("minPresValue")),
-        "max_pres_value": _to_float(values.get("maxPresValue")),
-        "resolution": _to_float(values.get("resolution")),
+        "min_pres_value": _limit_float(values.get("minPresValue")),
+        "max_pres_value": _limit_float(values.get("maxPresValue")),
+        "resolution": _limit_float(values.get("resolution")),
         "state_text": state_text,
         "number_of_states": _to_int(values.get("numberOfStates")),
         "active_text": _safe_text(values.get("activeText")),

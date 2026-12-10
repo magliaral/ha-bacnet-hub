@@ -41,6 +41,8 @@ from homeassistant.const import (
     UnitOfVolumeFlowRate,
 )
 
+from .point_overrides import STATE_CLASS_NONE
+
 _D = SensorDeviceClass
 
 # Concentrations as text: Home Assistant deprecated its CONCENTRATION_*
@@ -253,23 +255,42 @@ def number_device_class(point_unit: PointUnit) -> NumberDeviceClass | None:
     return device_class
 
 
-def sensor_state_class(device_class: SensorDeviceClass | None) -> SensorStateClass | None:
+def allowed_state_classes(device_class: SensorDeviceClass | None) -> list[SensorStateClass]:
+    """State classes Home Assistant accepts with the device class."""
+    allowed = DEVICE_CLASS_STATE_CLASSES.get(device_class) if device_class is not None else None
+    return [
+        state_class
+        for state_class in (
+            SensorStateClass.MEASUREMENT,
+            SensorStateClass.TOTAL,
+            SensorStateClass.TOTAL_INCREASING,
+        )
+        if allowed is None or state_class in allowed
+    ]
+
+
+def sensor_state_class(
+    device_class: SensorDeviceClass | None, chosen: str | None = None
+) -> SensorStateClass | None:
     """State class of a numeric, read-only point.
 
-    Meter readings (energy, volume, mass) count up; everything else is a
-    measurement. None if Home Assistant does not allow that state class with
+    ``chosen`` comes from the point settings: "none", or a state class that
+    applies while Home Assistant allows it with the device class. Without
+    one, meter readings (energy, volume) count up and everything else is a
+    measurement; None if Home Assistant does not allow that state class with
     the device class.
     """
+    if chosen == STATE_CLASS_NONE:
+        return None
+    allowed = allowed_state_classes(device_class)
+    if chosen in allowed:
+        return SensorStateClass(chosen)
     state_class = (
         SensorStateClass.TOTAL_INCREASING
         if device_class in _CUMULATIVE
         else SensorStateClass.MEASUREMENT
     )
-    if device_class is not None and state_class not in DEVICE_CLASS_STATE_CLASSES.get(
-        device_class, {state_class}
-    ):
-        return None
-    return state_class
+    return state_class if state_class in allowed else None
 
 
 # Home Assistant unit -> BACnet engineering unit of a published object. Kept

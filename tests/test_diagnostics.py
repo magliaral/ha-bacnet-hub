@@ -12,6 +12,7 @@ from custom_components.bacnet_hub.client_runtime import _client_cov_unsupported
 from custom_components.bacnet_hub.client_updates import KEY_CLIENT_UPDATES, ClientPointUpdates
 from custom_components.bacnet_hub.const import DOMAIN, KEY_CLIENT_POINT_ENTITIES
 from custom_components.bacnet_hub.diagnostics import async_get_config_entry_diagnostics
+from custom_components.bacnet_hub.metadata import KEY_METADATA_SYNC
 from custom_components.bacnet_hub.protocol.errors import FailureKind
 from custom_components.bacnet_hub.protocol.poller import CONTROL_POLL_SECONDS, POLL_SECONDS, Stream
 from custom_components.bacnet_hub.protocol.reads import DeviceReader
@@ -58,6 +59,7 @@ async def test_diagnostics_name_devices_by_instance_and_leave_out_addresses(monk
                             "bo_2": {
                                 "point_key": "bo_2", "type_slug": "bo", "client_address": DEVICE,
                                 "has_priority_array": True,
+                                "_overrides": {"platform": "binary_sensor", "cov": False},
                             },
                             "ai_1": {
                                 "point_key": "ai_1", "type_slug": "ai", "client_address": DEVICE,
@@ -68,6 +70,9 @@ async def test_diagnostics_name_devices_by_instance_and_leave_out_addresses(monk
                 },
                 KEY_CLIENT_POINT_ENTITIES: {"switch.bacnet_doi_5_bo_2": entity},
                 "client_diag_cache": {"entry1": {"client_5": {"object_list_size": 42}}},
+                KEY_METADATA_SYNC: {
+                    "entry1": SimpleNamespace(snapshot=lambda client_id: {"runs": 3, "device": client_id})
+                },
             }
         }
     )
@@ -100,6 +105,9 @@ async def test_diagnostics_name_devices_by_instance_and_leave_out_addresses(monk
     assert device["poller"]["points"] == 2
     assert device["poller"]["streams"] == {"value_300s": 1, "value_900s": 1}
     assert device["poller"]["cov_declined"] == {"no resources": 1}
+    assert device["metadata"] == {"runs": 3, "device": "client_5"}
+    assert device["points"]["bo_2"]["platform"] == "binary_sensor"
+    assert device["points"]["bo_2"]["settings"] == {"platform": "binary_sensor", "cov": False}
     assert device["points"]["bo_2"]["update_mode"] == "cov"
     assert device["points"]["bo_2"]["poll_seconds"] == CONTROL_POLL_SECONDS
     assert device["points"]["bo_2"]["cov"] == {

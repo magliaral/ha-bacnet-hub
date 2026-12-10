@@ -8,7 +8,8 @@ from typing import Any, Dict, Iterable, Optional
 import voluptuous as vol
 
 from homeassistant.config_entries import ConfigFlow, ConfigFlowResult, OptionsFlow
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import HomeAssistant, callback, split_entity_id
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import selector as sel
 
 from .const import (
@@ -21,6 +22,7 @@ from .const import (
     CONF_IMPORT_LABEL,
     CONF_IMPORT_LABELS,
     CONF_NETWORK_MODE,
+    CONF_POINT_OVERRIDES,
     CONF_PUBLISH_MODE,
     CONF_WRITE_PRIORITY,
     DEFAULT_BACNET_DEVICE_DESCRIPTION,
@@ -35,11 +37,38 @@ from .const import (
     NETWORK_MODE_FOREIGN,
     NETWORK_MODE_LOCAL,
     NETWORK_MODES,
+    POINT_MISSING_KEY,
+    POINT_OVERRIDES_KEY,
     PUBLISH_MODE_LABELS,
     WRITE_PRIORITY_OPTIONS,
+    client_display_name,
+)
+from .client_runtime import (
+    CLIENT_POINT_SUPPORTED_TYPES,
+    _client_cache_get,
+    _client_instance_for,
+    _entry_client_points,
+    _point_is_commandable,
+    _point_platform,
+    _point_platform_choices,
+    _point_unique_id,
+    _safe_text,
 )
 from .discovery import label_choices
 from .helpers.bacnet import foreign_device_settings, normalize_bbmd_address
+from .point_overrides import (
+    COV,
+    PLATFORM,
+    STATE_CLASS,
+    STATE_CLASS_AUTO,
+    STATE_CLASS_NONE,
+    WRITE_TARGET,
+    WRITE_TARGET_PRESENT_VALUE,
+    WRITE_TARGET_RELINQUISH_DEFAULT,
+    entry_overrides,
+    override_key,
+)
+from .units import allowed_state_classes, point_unit
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -293,6 +322,63 @@ async def _async_ensure_default_label(hass: HomeAssistant) -> str:
     return ""
 
 
+# Selector translation keys of the point settings
+_SELECTOR_PLATFORM = "point_platform"
+_SELECTOR_STATE_CLASS = "point_state_class"
+_SELECTOR_WRITE_TARGET = "point_write_target"
+# Point list order: by object type as the import knows them, then instance.
+_TYPE_ORDER = {slug: index for index, (slug, _) in enumerate(CLIENT_POINT_SUPPORTED_TYPES.values())}
+_ANALOG_SLUGS = frozenset({"ai", "ao", "av"})
+
+
+def _point_label(point: Dict[str, Any], customized: bool) -> str:
+    """e.g. "Room temperature (AI 1)"; customized points are marked."""
+    type_slug = str(point.get("type_slug") or "")
+    name = _safe_text(point.get("description")) or _safe_text(point.get("object_name"))
+    ident = f"{type_slug.upper()} {point.get('object_instance')}"
+    label = f"{name} ({ident})" if name else ident
+    return f"✎ {label}" if customized else label
+
+
+def _move_point_entity(
+    registry: er.EntityRegistry,
+    entry: Any,
+    unique_id: str,
+    old_domain: str,
+    new_domain: str,
+) -> None:
+    """Carry a point's entity over to the platform chosen for it.
+
+    The old domain's registry entry goes; the name, icon, area, labels and
+    aliases it was given and whether it is disabled or hidden move to the
+    new domain's entry, which keeps the object id, so only the domain part
+    of the entity ID changes.
+    """
+    old_entity_id = registry.async_get_entity_id(old_domain, DOMAIN, unique_id)
+    if old_entity_id is None:
+        return
+    old = registry.async_get(old_entity_id)
+    registry.async_remove(old_entity_id)
+    new = registry.async_get_or_create(
+        new_domain,
+        DOMAIN,
+        unique_id,
+        suggested_object_id=split_entity_id(old_entity_id)[1],
+        config_entry=entry,
+        device_id=old.device_id,
+    )
+    registry.async_update_entity(
+        new.entity_id,
+        name=old.name,
+        icon=old.icon,
+        area_id=old.area_id,
+        labels=set(old.labels),
+        aliases=old.aliases,
+        disabled_by=old.disabled_by,
+        hidden_by=old.hidden_by,
+    )
+
+
 def _current_labels_from_store(store: Dict[str, Any]) -> list[str]:
     labels = _as_string_list(store.get(CONF_IMPORT_LABELS))
     if labels:
@@ -428,9 +514,222 @@ class BacnetHubOptionsFlow(OptionsFlow):
         self._opts.pop("_edit_index", None)
         self._previous_mode = str(self._opts.get(CONF_PUBLISH_MODE) or "").strip().lower()
         self._previous_labels = set(_current_labels_from_store(self._opts))
+        # Point settings being edited, and the device and point the steps
+        # work on.
+        self._overrides: Dict[str, Dict[str, Any]] = entry_overrides(config_entry.options)
+        self._client_id: str | None = None
+        self._point_key: str | None = None
 
     async def async_step_init(self, user_input: Optional[Dict] = None) -> ConfigFlowResult:
-        return await self.async_step_device(user_input)
+        return self.async_show_menu(step_id="init", menu_options=["device", "points"])
+
+    # ----- point settings
+
+    def _devices(self) -> Dict[str, str]:
+        """Devices with imported points: client id -> label."""
+        devices: Dict[str, str] = {}
+        for client_id, points in _entry_client_points(self.hass, self._entry.entry_id).items():
+            listed = [point for point in points.values() if point and not point.get(POINT_MISSING_KEY)]
+            if not listed:
+                continue
+            instance = _client_instance_for(listed[0], str(client_id))
+            name = _client_cache_get(self.hass, self._entry.entry_id, str(client_id)).get("name")
+            devices[str(client_id)] = f"{name or client_display_name(instance)} ({instance})"
+        return dict(sorted(devices.items(), key=lambda item: item[1].casefold()))
+
+    def _points(self) -> Dict[str, Dict[str, Any]]:
+        """The chosen device's listed points, without their stored settings."""
+        points = _entry_client_points(self.hass, self._entry.entry_id).get(self._client_id or "", {})
+        listed = {
+            str(point_key): {key: value for key, value in point.items() if key != POINT_OVERRIDES_KEY}
+            for point_key, point in points.items()
+            if point and not point.get(POINT_MISSING_KEY)
+        }
+        return dict(
+            sorted(
+                listed.items(),
+                key=lambda item: (
+                    _TYPE_ORDER.get(str(item[1].get("type_slug")), len(_TYPE_ORDER)),
+                    int(item[1].get("object_instance") or 0),
+                ),
+            )
+        )
+
+    def _override_key(self, point: Dict[str, Any]) -> str:
+        return override_key(_client_instance_for(point, self._client_id or ""), self._point_key or "")
+
+    async def async_step_points(self, user_input: Optional[Dict] = None) -> ConfigFlowResult:
+        """Choose the device; skipped when there is only one."""
+        devices = self._devices()
+        if not devices:
+            return self.async_abort(reason="no_points")
+        if user_input is not None and user_input.get("device") in devices:
+            self._client_id = str(user_input["device"])
+            return await self.async_step_point_select()
+        if user_input is None and len(devices) == 1:
+            self._client_id = next(iter(devices))
+            return await self.async_step_point_select()
+        schema = vol.Schema(
+            {
+                vol.Required(
+                    "device",
+                    default=self._client_id if self._client_id in devices else next(iter(devices)),
+                ): sel.SelectSelector(
+                    sel.SelectSelectorConfig(
+                        options=[
+                            sel.SelectOptionDict(value=client_id, label=label)
+                            for client_id, label in devices.items()
+                        ],
+                        mode=sel.SelectSelectorMode.DROPDOWN,
+                    )
+                ),
+            }
+        )
+        return self.async_show_form(step_id="points", data_schema=schema)
+
+    async def async_step_point_select(self, user_input: Optional[Dict] = None) -> ConfigFlowResult:
+        points = self._points()
+        if not points:
+            return self.async_abort(reason="no_points")
+        if user_input is not None and user_input.get("point") in points:
+            self._point_key = str(user_input["point"])
+            return await self.async_step_point()
+        options = []
+        for point_key, point in points.items():
+            customized = override_key(_client_instance_for(point, self._client_id or ""), point_key)
+            options.append(
+                sel.SelectOptionDict(
+                    value=point_key, label=_point_label(point, customized in self._overrides)
+                )
+            )
+        default = self._point_key if self._point_key in points else next(iter(points))
+        schema = vol.Schema(
+            {
+                vol.Required("point", default=default): sel.SelectSelector(
+                    sel.SelectSelectorConfig(options=options, mode=sel.SelectSelectorMode.DROPDOWN)
+                ),
+            }
+        )
+        return self.async_show_form(
+            step_id="point_select",
+            data_schema=schema,
+            description_placeholders={"device": self._devices().get(self._client_id or "", "")},
+        )
+
+    async def async_step_point(self, user_input: Optional[Dict] = None) -> ConfigFlowResult:
+        """Settings of one point; only deviations from its defaults are kept."""
+        point = self._points().get(self._point_key or "")
+        if point is None:
+            return await self.async_step_point_select()
+        key = self._override_key(point)
+        current = self._overrides.get(key, {})
+        platforms = _point_platform_choices(point)
+        state_classes: list[str] = []
+        if str(point.get("type_slug")) in _ANALOG_SLUGS and "sensor" in platforms:
+            state_classes = [STATE_CLASS_AUTO, STATE_CLASS_NONE] + [
+                str(state_class)
+                for state_class in allowed_state_classes(point_unit(point.get("unit")).device_class)
+            ]
+        # Commandable points shown writable by default (number, switch, select)
+        write_targets: list[str] = []
+        if _point_is_commandable(point) and len(platforms) > 1:
+            write_targets = [WRITE_TARGET_PRESENT_VALUE, WRITE_TARGET_RELINQUISH_DEFAULT]
+
+        if user_input is not None:
+            chosen: Dict[str, Any] = {}
+            platform = user_input.get(PLATFORM)
+            if platform in platforms[1:]:
+                chosen[PLATFORM] = platform
+            if user_input.get(COV, True) is False:
+                chosen[COV] = False
+            state_class = user_input.get(STATE_CLASS)
+            if (
+                state_class in state_classes
+                and state_class != STATE_CLASS_AUTO
+                and chosen.get(PLATFORM, platforms[0]) == "sensor"
+            ):
+                chosen[STATE_CLASS] = state_class
+            if user_input.get(WRITE_TARGET) == WRITE_TARGET_RELINQUISH_DEFAULT and write_targets:
+                chosen[WRITE_TARGET] = WRITE_TARGET_RELINQUISH_DEFAULT
+            if chosen:
+                self._overrides[key] = chosen
+            else:
+                self._overrides.pop(key, None)
+            menu = ["point_select", "points_save"]
+            if len(self._devices()) > 1:
+                menu.insert(1, "points")
+            return self.async_show_menu(step_id="point_done", menu_options=menu)
+
+        fields: Dict[Any, Any] = {}
+        if len(platforms) > 1:
+            default_platform = current.get(PLATFORM)
+            if default_platform not in platforms:
+                default_platform = platforms[0]
+            fields[vol.Required(PLATFORM, default=default_platform)] = sel.SelectSelector(
+                sel.SelectSelectorConfig(
+                    options=platforms,
+                    mode=sel.SelectSelectorMode.DROPDOWN,
+                    translation_key=_SELECTOR_PLATFORM,
+                )
+            )
+        fields[vol.Required(COV, default=current.get(COV, True))] = sel.BooleanSelector()
+        if state_classes:
+            default_state_class = current.get(STATE_CLASS, STATE_CLASS_AUTO)
+            if default_state_class not in state_classes:
+                default_state_class = STATE_CLASS_AUTO
+            fields[vol.Required(STATE_CLASS, default=default_state_class)] = sel.SelectSelector(
+                sel.SelectSelectorConfig(
+                    options=state_classes,
+                    mode=sel.SelectSelectorMode.DROPDOWN,
+                    translation_key=_SELECTOR_STATE_CLASS,
+                )
+            )
+        if write_targets:
+            fields[
+                vol.Required(WRITE_TARGET, default=current.get(WRITE_TARGET, WRITE_TARGET_PRESENT_VALUE))
+            ] = sel.SelectSelector(
+                sel.SelectSelectorConfig(
+                    options=write_targets,
+                    mode=sel.SelectSelectorMode.DROPDOWN,
+                    translation_key=_SELECTOR_WRITE_TARGET,
+                )
+            )
+        return self.async_show_form(
+            step_id="point",
+            data_schema=vol.Schema(fields),
+            description_placeholders={"point": _point_label(point, False)},
+        )
+
+    async def async_step_points_save(self, user_input: Optional[Dict] = None) -> ConfigFlowResult:
+        """Store the point settings; entities whose platform changes move
+        before the reload creates them on the new one."""
+        before = entry_overrides(self._entry.options)
+        registry = er.async_get(self.hass)
+        for client_id, points in _entry_client_points(self.hass, self._entry.entry_id).items():
+            for point_key, raw in points.items():
+                if not raw:
+                    continue
+                point = {key: value for key, value in raw.items() if key != POINT_OVERRIDES_KEY}
+                key = override_key(_client_instance_for(point, str(client_id)), str(point_key))
+                if before.get(key) == self._overrides.get(key):
+                    continue
+                old_platform = _point_platform({**point, POINT_OVERRIDES_KEY: before.get(key, {})})
+                new_platform = _point_platform({**point, POINT_OVERRIDES_KEY: self._overrides.get(key, {})})
+                if old_platform == new_platform:
+                    continue
+                unique_id = _point_unique_id(
+                    self._entry.entry_id,
+                    str(client_id),
+                    str(point.get("type_slug") or ""),
+                    int(point.get("object_instance") or 0),
+                )
+                _move_point_entity(registry, self._entry, unique_id, old_platform, new_platform)
+        options = dict(self._entry.options or {})
+        if self._overrides:
+            options[CONF_POINT_OVERRIDES] = self._overrides
+        else:
+            options.pop(CONF_POINT_OVERRIDES, None)
+        return self.async_create_entry(title="", data=options)
 
     async def async_step_device(self, user_input: Optional[Dict] = None) -> ConfigFlowResult:
         detected_default = await _async_default_address(self.hass)
