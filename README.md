@@ -71,10 +71,35 @@ settings above plus:
   every write to a commandable point of any client device. `8` is *Manual
   Operator* and overrides the controller's own program until the slot is
   released; `16` is the lowest priority. Changing it reloads the integration.
+- **Network mode**, **BBMD address** and **Registration lifetime (TTL)**:
+  see [Devices in other IP subnets](#devices-in-other-ip-subnets).
 - **Labels**: the labels whose entities are published.
 - **Enable verbose bacpypes3 debug logging**: writes every BACnet request,
   response and notification to the Home Assistant log. Only for
   troubleshooting; the log grows quickly.
+
+### Devices in other IP subnets
+
+BACnet discovery (Who-Is, I-Am) uses broadcasts, which stay in the hub's own
+IP subnet. To reach devices in other subnets, set **Network mode** to
+*Foreign device (BBMD)* and enter:
+
+| Field | Meaning | Default |
+| --- | --- | --- |
+| BBMD address | IPv4 address of a BBMD of the BACnet network, optionally with port, for example `192.168.10.1` or `192.168.10.1:47808`. Host names are not supported. | – |
+| Registration lifetime (TTL) | How long the BBMD keeps the hub registered, `30`–`65535` s. The hub renews the registration in time. | `900` |
+
+The hub then registers with the BBMD as a foreign device and sends its
+broadcasts through it. After every successful registration it announces
+itself (I-Am) and looks for devices again. If the BBMD refuses the
+registration, a repair issue shows the result code and the hub tries again
+after 1 minute, then with growing pauses of up to 15 minutes. A registration
+that expired because the BBMD did not answer a renewal is renewed at once.
+When the hub stops, it withdraws its registration.
+
+The default *Local* keeps the previous behaviour. An installation that set a
+BBMD by hand in the config entry (`foreign`, `ttl`) keeps working; the options
+show these values as defaults until they are saved.
 
 ## Publishing Home Assistant entities to BACnet
 
@@ -486,8 +511,10 @@ vendor, system status) and the network settings (IP address, subnet mask, MAC
 address). Imported devices also have the **Connection** entity and the point
 counters described under [Requests and unreachable devices](#requests-and-unreachable-devices).
 
-**Download diagnostics** on the integration's page adds, per device, the
-size of its object list, the request queue (open and queued requests, silent state, counters), how the
+**Download diagnostics** on the integration's page shows the network mode
+and, for a foreign device, the state of the registration (registered,
+refused with result code, expired; counters, next attempt). It adds, per
+device, the size of its object list, the request queue (open and queued requests, silent state, counters), how the
 device is read (ReadPropertyMultiple in use, objects per request), the
 background reads (points, intervals, counters, declined COV subscriptions)
 and the property subscriptions it declined; per point, the update mode
@@ -496,7 +523,8 @@ by instance number; the file contains no addresses.
 
 ## Limitations
 
-- BACnet/IP over IPv4 only; no BBMD or foreign device registration.
+- BACnet/IP over IPv4 only. The hub reaches other IP subnets as a foreign
+  device of a BBMD; it does not act as a BBMD itself.
 - One hub per Home Assistant instance.
 - Mappings are managed through labels only; there is no manual mapping editor.
 - Published `multiStateValue` objects have no mirror entity.
@@ -516,6 +544,10 @@ by instance number; the file contains no addresses.
   the same host uses the port. Stop the other application, or change the
   port in the address field of the hub's options. Home Assistant retries
   the setup on its own; the issue goes away once the hub has started.
+- **Repair issue "The BBMD refused the foreign device registration":**
+  check that the BBMD accepts foreign device registrations and that the
+  BBMD address in the options is right. The hub keeps trying; the issue
+  goes away once the registration succeeds.
 - **Repair issue "BACnet device … is unreachable":** the device has not
   answered for more than 15 minutes. Check its power supply and network
   connection; the issue goes away when the device answers again.

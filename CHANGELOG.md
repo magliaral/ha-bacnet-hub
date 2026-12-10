@@ -67,6 +67,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   priority and array index, for example `relinquishDefault`. It sends one
   WriteProperty request and re-reads the point right after it. The priority
   array itself, read-only in BACnet, is not written.
+- Devices in other IP subnets: with the network mode *Foreign device
+  (BBMD)* in the options, the hub registers with a BBMD (IPv4 address,
+  optional port) for a lifetime of 900 s by default and sends its
+  broadcasts through it. A refused registration shows a repair issue with
+  the result code and is tried again after 1 minute, then with growing
+  pauses of up to 15 minutes; an expired registration is renewed at once.
+  After every successful registration the hub announces itself and looks
+  for devices again; when it stops, it withdraws the registration. The
+  diagnostics download shows the network mode and the registration state.
+  Existing installations stay in the local mode.
 
 ### Fixed
 
@@ -143,6 +153,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- A foreign device registration set by hand in the config entry (`foreign`,
+  `ttl`; no option in earlier versions) keeps working until the options are
+  saved with a network mode, and the options show it as defaults. Without
+  `ttl` it now lasts 900 s instead of 30 s. A host name as `foreign`, which
+  stopped the hub from starting, is ignored with a warning in the log. With
+  the hand-set BBMD mode (`bbmd`), the hub's network port object now has the
+  foreign device table that BACnet requires in this mode.
 - The priority array and relinquish default of commandable points whose
   device does not support COV for the priority array are read every
   5 minutes instead of every 30 seconds, together with the other background
