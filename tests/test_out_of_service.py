@@ -13,7 +13,7 @@ from bacpypes3.basetypes import StatusFlags
 from bacpypes3.primitivedata import Boolean
 from homeassistant.exceptions import HomeAssistantError
 
-from custom_components.bacnet_hub import (
+from custom_components.bacnet_hub.services import (
     ATTR_OUT_OF_SERVICE,
     SERVICE_SET_OUT_OF_SERVICE_SCHEMA,
     _async_set_out_of_service_targets,
@@ -294,7 +294,7 @@ def test_number_takes_limits_and_step_from_device() -> None:
 # --- set_present_value ---------------------------------------------------------------
 
 
-from custom_components.bacnet_hub import (  # noqa: E402
+from custom_components.bacnet_hub.services import (  # noqa: E402
     ATTR_VALUE,
     SERVICE_SET_PRESENT_VALUE_SCHEMA,
 )

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
-import custom_components.bacnet_hub as bacnet_hub_init
+import custom_components.bacnet_hub.services as services_module
 import custom_components.bacnet_hub.client_point_entities as entities_module
 from custom_components.bacnet_hub.client_point_entities import (
     BacnetClientPointBase,
@@ -55,9 +55,9 @@ def test_remove_missing_points_removes_flagged_entities_only(monkeypatch) -> Non
 
     removed: list[str] = []
     registry = SimpleNamespace(async_remove=removed.append)
-    monkeypatch.setattr(bacnet_hub_init.er, "async_get", lambda hass: registry)
+    monkeypatch.setattr(services_module.er, "async_get", lambda hass: registry)
     monkeypatch.setattr(
-        bacnet_hub_init.er,
+        services_module.er,
         "async_entries_for_config_entry",
         lambda reg, entry_id: [
             SimpleNamespace(entity_id="binary_sensor.bacnet_doi_5_bi_9", unique_id="entry1-client_5-point-bi-9", domain="binary_sensor"),
@@ -73,7 +73,7 @@ def test_remove_missing_points_removes_flagged_entities_only(monkeypatch) -> Non
         ],
     )
 
-    result = bacnet_hub_init._remove_missing_points(hass)
+    result = services_module._remove_missing_points(hass)
 
     assert sorted(result) == [
         "binary_sensor.bacnet_doi_5_bi_9",

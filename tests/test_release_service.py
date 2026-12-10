@@ -10,8 +10,8 @@ from bacpypes3.basetypes import PriorityValue
 from bacpypes3.primitivedata import Null
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 
-import custom_components.bacnet_hub as bacnet_hub_init
-from custom_components.bacnet_hub import (
+import custom_components.bacnet_hub.services as services_module
+from custom_components.bacnet_hub.services import (
     ATTR_PRIORITY,
     DEFAULT_RELEASE_PRIORITY,
     SERVICE_RELEASE_SCHEMA,
@@ -209,7 +209,7 @@ async def test_extract_targets_uses_target_selection(monkeypatch) -> None:
     helper = SimpleNamespace(
         TargetSelection=_Selection, async_extract_referenced_entity_ids=_extract
     )
-    monkeypatch.setattr(bacnet_hub_init, "target_helper", helper)
+    monkeypatch.setattr(services_module, "target_helper", helper)
     call = SimpleNamespace(data={"entity_id": ["number.a"], "device_id": "dev1"})
 
     result = await _async_extract_target_entity_ids(_fake_hass(), call)
