@@ -14,6 +14,7 @@ from bacpypes3.apdu import (
     ComplexAckPDU,
     ConfirmedCOVNotificationRequest,
     Error,
+    GetEventInformationRequest,
     ReadPropertyMultipleRequest,
     ReadPropertyRequest,
     SubscribeCOVRequest,
@@ -397,10 +398,13 @@ async def test_any_packet_from_the_device_lifts_the_silence(throttle, network) -
     assert network.has(second)
 
 
-async def test_unanswered_multiple_read_does_not_silence_the_device(throttle, network) -> None:
-    multiple = ReadPropertyMultipleRequest(destination=DEVICE)
-    throttle.request(multiple)
-    network.future(multiple).set_exception(_no_response())
+@pytest.mark.parametrize("request_type", [ReadPropertyMultipleRequest, GetEventInformationRequest])
+async def test_unanswered_multiple_read_or_alarm_query_does_not_silence_the_device(
+    throttle, network, request_type
+) -> None:
+    unanswered = request_type(destination=DEVICE)
+    throttle.request(unanswered)
+    network.future(unanswered).set_exception(_no_response())
     await _settle()
     single = _read()
     throttle.request(single)
@@ -437,10 +441,13 @@ async def test_contact_tracks_the_last_packet_and_the_first_unanswered_request(
     assert throttle.contact(DEVICE) == (0.0, None, 0)
 
 
-async def test_unanswered_notifications_say_nothing_about_reachability(throttle, network) -> None:
-    notification = _notification()
-    throttle.request(notification)
-    network.future(notification).set_exception(_no_response())
+@pytest.mark.parametrize("make", [_notification, lambda: GetEventInformationRequest(destination=DEVICE)])
+async def test_unanswered_notifications_and_alarm_queries_say_nothing_about_reachability(
+    throttle, network, make
+) -> None:
+    unanswered = make()
+    throttle.request(unanswered)
+    network.future(unanswered).set_exception(_no_response())
     await _settle()
     assert throttle.contact(DEVICE) == (None, None, 0)
 

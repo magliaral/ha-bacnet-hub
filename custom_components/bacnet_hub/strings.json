@@ -233,6 +233,9 @@
             "name": "Last contact"
           }
         }
+      },
+      "alarm": {
+        "name": "Alarm"
       }
     },
     "sensor": {
@@ -241,6 +244,17 @@
       },
       "polled_points": {
         "name": "Polled points"
+      },
+      "active_alarms": {
+        "name": "Active alarms",
+        "state_attributes": {
+          "alarms": {
+            "name": "Alarms"
+          },
+          "unacknowledged": {
+            "name": "Unacknowledged"
+          }
+        }
       }
     },
     "button": {

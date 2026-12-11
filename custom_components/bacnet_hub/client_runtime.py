@@ -419,6 +419,18 @@ def _entry_client_points(hass: HomeAssistant, entry_id: str) -> dict[str, dict[s
     return _client_points_root(hass).setdefault(entry_id, {})
 
 
+def alarm_flag_signal(entry_id: str) -> str:
+    """The in-alarm status flag of a point changed; the payload is the
+    point's client id."""
+    return f"{DOMAIN}_alarm_flag_{entry_id}"
+
+
+def point_in_alarm(point: dict[str, Any]) -> bool | None:
+    """The point's in-alarm status flag; None until its statusFlags were read."""
+    flags = point.get("status_flags")
+    return None if flags is None else "in-alarm" in flags
+
+
 def _client_points_set(
     hass: HomeAssistant,
     entry_id: str,
@@ -426,7 +438,14 @@ def _client_points_set(
     payload: dict[str, dict[str, Any]],
 ) -> None:
     cache = _client_points_get(hass, entry_id, client_id)
+    flag_changed = False
+    for point_key, point in (payload or {}).items():
+        # Unknown counts as not in alarm: a flag first read as set counts.
+        after = point_in_alarm(point or {})
+        flag_changed |= after is not None and bool(point_in_alarm(cache.get(point_key) or {})) != after
     cache.update(payload or {})
+    if flag_changed:
+        async_dispatcher_send(hass, alarm_flag_signal(entry_id), client_id)
 
 
 def _normalize_write_priority(value: Any) -> int:

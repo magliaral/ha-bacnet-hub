@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from bacpypes3.pdu import Address
 
 import custom_components.bacnet_hub.client_updates as updates_module
+from custom_components.bacnet_hub.alarms import KEY_ALARM_MONITOR
 from custom_components.bacnet_hub.client_runtime import _client_cov_unsupported
 from custom_components.bacnet_hub.client_updates import KEY_CLIENT_UPDATES, ClientPointUpdates
 from custom_components.bacnet_hub.const import DOMAIN, KEY_CLIENT_POINT_ENTITIES
@@ -73,6 +74,9 @@ async def test_diagnostics_name_devices_by_instance_and_leave_out_addresses(monk
                 KEY_METADATA_SYNC: {
                     "entry1": SimpleNamespace(snapshot=lambda client_id: {"runs": 3, "device": client_id})
                 },
+                KEY_ALARM_MONITOR: {
+                    "entry1": SimpleNamespace(snapshot=lambda client_id: {"active": 2, "device": client_id})
+                },
             }
         }
     )
@@ -106,6 +110,7 @@ async def test_diagnostics_name_devices_by_instance_and_leave_out_addresses(monk
     assert device["poller"]["streams"] == {"value_300s": 1, "value_900s": 1}
     assert device["poller"]["cov_declined"] == {"no resources": 1}
     assert device["metadata"] == {"runs": 3, "device": "client_5"}
+    assert device["alarms"] == {"active": 2, "device": "client_5"}
     assert device["points"]["bo_2"]["platform"] == "binary_sensor"
     assert device["points"]["bo_2"]["settings"] == {"platform": "binary_sensor", "cov": False}
     assert device["points"]["bo_2"]["update_mode"] == "cov"

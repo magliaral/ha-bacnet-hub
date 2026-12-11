@@ -22,9 +22,12 @@ Rules, per destination:
 * After a request ends without any answer (local noResponse abort), further
   requests fail at once for ``SILENCE_SECONDS``; any packet from the device
   lifts this. Writes and the hub's own COV notifications are always sent.
+  An unanswered ReadPropertyMultiple or GetEventInformation does not count:
+  a device may drop these services while it answers all others.
 * The time of the last packet from a destination and of the first request
   it left unanswered since then are kept for the hub's reachability check
-  (``contact``).
+  (``contact``); an unanswered GetEventInformation does not count there
+  either.
 * Confirmed COV notifications to a subscriber keep only the newest queued
   notification per monitored object; the replaced one is cancelled (only
   bacpypes3's ``cov_confirmation`` callback waits for it).
@@ -52,6 +55,7 @@ from bacpypes3.apdu import (
     AbortPDU,
     AbortReason,
     ConfirmedCOVNotificationRequest,
+    GetEventInformationRequest,
     ReadPropertyMultipleRequest,
     SubscribeCOVPropertyRequest,
     SubscribeCOVRequest,
@@ -207,12 +211,18 @@ class _Request:
         )
 
     @property
-    def silences_peer(self) -> bool:
-        # A device may drop ReadPropertyMultiple while it answers everything
-        # else; notifications go to a subscriber, not to a polled device.
+    def tells_reachability(self) -> bool:
+        # Notifications go to a subscriber, not to a polled device; a device
+        # may drop GetEventInformation while it answers everything else.
         return self.cls is not RequestClass.NOTIFY and not isinstance(
-            self.apdu, ReadPropertyMultipleRequest
+            self.apdu, GetEventInformationRequest
         )
+
+    @property
+    def silences_peer(self) -> bool:
+        # Likewise for ReadPropertyMultiple; an unanswered one still counts
+        # for the reachability check.
+        return self.tells_reachability and not isinstance(self.apdu, ReadPropertyMultipleRequest)
 
 
 @dataclass
@@ -500,7 +510,7 @@ class PeerThrottle:
                     outer.set_result(inner.result())
                 else:
                     outer.set_exception(err)
-            if is_local_no_response(err) and entry.cls is not RequestClass.NOTIFY:
+            if is_local_no_response(err) and entry.tells_reachability:
                 if peer.unanswered_since is None:
                     peer.unanswered_since = self._clock()
                 peer.unanswered += 1

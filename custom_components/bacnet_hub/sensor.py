@@ -21,6 +21,7 @@ from .const import (
     published_observer_is_config,
     published_observer_platform,
 )
+from .alarms import KEY_ALARM_MONITOR, AlarmMonitor, BacnetDeviceActiveAlarms
 from .client_point_entities import BacnetClientPointSensor
 from .client_updates import entry_client_updates
 from .device_health import (
@@ -168,6 +169,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
     metadata = MetadataSync(hass, entry.entry_id)
     data.setdefault(KEY_METADATA_SYNC, {})[entry.entry_id] = metadata
     entry.async_on_unload(metadata.stop)
+    alarms = AlarmMonitor(hass, entry.entry_id)
+    data.setdefault(KEY_ALARM_MONITOR, {})[entry.entry_id] = alarms
+    entry.async_on_unload(alarms.stop)
 
     def _schedule_import_retry(instance: int, err: BaseException) -> None:
         """Retry a transiently failed point import with backoff per device."""
@@ -399,6 +403,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
 
         _client_points_set(hass, entry.entry_id, client_id, payload)
         metadata.device_imported(client_id)
+        alarms.device_imported(client_id)
         async_dispatcher_send(hass, _client_points_signal(entry.entry_id, client_id))
         async_dispatcher_send(hass, _entry_points_signal(entry.entry_id), {"client_id": client_id})
         entities = _client_point_entities(
@@ -471,6 +476,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
         updates = entry_client_updates(hass, entry.entry_id).get(client_id)
         if updates is not None:
             updates.reset_cov()
+        alarms.reset(client_id)
 
     async def _process_client_iam_once(instance: int, address: str) -> None:
         new_entities: list[SensorEntity] = []
@@ -724,8 +730,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
         entry,
         async_add_entities,
         lambda client_id, client_instance: [
-            BacnetDevicePointCount(hass, entry.entry_id, client_id, client_instance, key)
-            for key in ("cov_subscriptions", "polled_points")
+            *(
+                BacnetDevicePointCount(hass, entry.entry_id, client_id, client_instance, key)
+                for key in ("cov_subscriptions", "polled_points")
+            ),
+            BacnetDeviceActiveAlarms(hass, entry.entry_id, client_id, client_instance),
         ],
     )
     entry.async_on_unload(lambda: async_clear_device_health(hass, entry.entry_id))

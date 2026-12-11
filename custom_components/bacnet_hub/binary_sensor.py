@@ -16,6 +16,7 @@ from .const import (
     published_observer_platform,
 )
 from .client_runtime import _point_platform, _setup_client_point_platform
+from .alarms import BacnetDeviceAlarm
 from .device_health import BacnetDeviceConnection, setup_device_entities
 
 
@@ -77,6 +78,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
         entry,
         async_add_entities,
         lambda client_id, client_instance: [
-            BacnetDeviceConnection(hass, entry.entry_id, client_id, client_instance)
+            BacnetDeviceConnection(hass, entry.entry_id, client_id, client_instance),
+            BacnetDeviceAlarm(hass, entry.entry_id, client_id, client_instance),
         ],
     )

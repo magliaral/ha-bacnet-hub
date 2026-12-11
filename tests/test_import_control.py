@@ -28,6 +28,7 @@ from custom_components.bacnet_hub.const import (
     POINT_OVERRIDES_KEY,
     client_iam_signal,
 )
+from custom_components.bacnet_hub.alarms import ALARM_FIRST_RUN_SECONDS, KEY_ALARM_MONITOR
 from custom_components.bacnet_hub.metadata import KEY_METADATA_SYNC, METADATA_SECONDS
 from custom_components.bacnet_hub.protocol.throttle import PeerSilentError
 from custom_components.bacnet_hub.server import CLIENT_IAM_CACHE_KEY
@@ -341,6 +342,8 @@ async def test_new_firmware_or_return_forgets_the_learned_capabilities(setup) ->
     unsupported = _client_cov_unsupported(setup.hass, ENTRY_ID, "client_5")
     setup.device_data = {"online": True, "firmware_revision": "1.0"}
     await setup.start()
+    alarms = setup.hass.data[DOMAIN][KEY_ALARM_MONITOR][ENTRY_ID]
+    alarms.reset = lambda client_id: resets.append(f"alarms {client_id}")
 
     await _i_am(setup)  # first import
     await _i_am(setup)  # same firmware
@@ -349,19 +352,19 @@ async def test_new_firmware_or_return_forgets_the_learned_capabilities(setup) ->
 
     setup.device_data = {"online": True, "firmware_revision": "1.1"}
     await _i_am(setup)
-    assert resets == ["reader", "cov"]
+    assert resets == ["reader", "cov", "alarms client_5"]
     assert not unsupported
 
     setup.device_data = {"online": False}
     await _i_am(setup)
     setup.device_data = {"online": True}
     await _i_am(setup)
-    assert resets == ["reader", "cov"] * 2
+    assert resets == ["reader", "cov", "alarms client_5"] * 2
 
 
 async def test_import_applies_point_settings_and_schedules_the_metadata_run(setup) -> None:
     """Point settings of the options reach the imported payloads, and the
-    import schedules the device's metadata run."""
+    import schedules the device's metadata run and alarm query."""
     setup.points = [("analog-input", 1), ("analog-input", 2)]
     setup.entry.options = {
         CONF_POINT_OVERRIDES: {"5:ai_1": {"cov": False}, "6:ai_2": {"cov": False}}
@@ -375,3 +378,5 @@ async def test_import_applies_point_settings_and_schedules_the_metadata_run(setu
     assert POINT_OVERRIDES_KEY not in points["ai_2"]  # setting of another device
     metadata = setup.hass.data[DOMAIN][KEY_METADATA_SYNC][ENTRY_ID]
     assert metadata.snapshot("client_5")["next_run_in_seconds"] == METADATA_SECONDS
+    alarms = setup.hass.data[DOMAIN][KEY_ALARM_MONITOR][ENTRY_ID]
+    assert alarms.snapshot("client_5")["next_run_in_seconds"] == ALARM_FIRST_RUN_SECONDS

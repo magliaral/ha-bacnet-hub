@@ -1,5 +1,6 @@
 """Diagnostics download: network mode, request throttle, reader, poller and
-metadata runs per device, update state and settings per point.
+metadata runs and alarm queries per device, update state and settings per
+point.
 
 Addresses stay out: devices appear under their client id (device instance),
 the throttle of a destination that is no known device under a counter.
@@ -27,6 +28,7 @@ from .const import (
     POINT_UNAVAILABLE_KEY,
     POINT_UNAVAILABLE_REASON_KEY,
 )
+from .alarms import alarm_monitor
 from .metadata import metadata_sync
 from .point_overrides import point_overrides
 from .protocol.poller import Stream
@@ -106,6 +108,7 @@ async def async_get_config_entry_diagnostics(
     }
     pollers = entry_client_updates(hass, entry_id)
     metadata = metadata_sync(hass, entry_id)
+    alarms = alarm_monitor(hass, entry_id)
     devices: dict[str, Any] = {}
     for client_id, points in sorted(points_by_client.items()):
         updates = pollers.get(str(client_id))
@@ -138,6 +141,7 @@ async def async_get_config_entry_diagnostics(
             "reader": _reader(hass, entry_id, points),
             "poller": None if updates is None else updates.snapshot(),
             "metadata": None if metadata is None else metadata.snapshot(str(client_id)),
+            "alarms": None if alarms is None else alarms.snapshot(str(client_id)),
             "points": device_points,
         }
     server = hass.data.get(DOMAIN, {}).get("servers", {}).get(entry_id)
