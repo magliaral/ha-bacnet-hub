@@ -1,8 +1,9 @@
-"""Alarm queries over UDP on 127.0.0.1.
+"""Alarm queries and acknowledgments over UDP on 127.0.0.1.
 
 A real BacnetHubServer asks a bacpypes3 device that answers
-GetEventInformation in pages of one object; a plain bacpypes3 device rejects
-the service as unrecognized.
+GetEventInformation in pages of one object and checks each
+AcknowledgeAlarm's state and timestamp; a plain bacpypes3 device rejects the
+service as unrecognized.
 """
 
 from __future__ import annotations
@@ -14,8 +15,10 @@ from typing import Any
 
 import pytest
 from bacpypes3.apdu import (
+    AcknowledgeAlarmRequest,
     GetEventInformationACK,
     GetEventInformationRequest,
+    SimpleAckPDU,
 )
 from bacpypes3.app import Application
 from bacpypes3.basetypes import (
@@ -26,10 +29,12 @@ from bacpypes3.basetypes import (
     NotifyType,
     TimeStamp,
 )
+from bacpypes3.errors import ExecutionError
 from bacpypes3.object import ObjectType
 from bacpypes3.primitivedata import Date, ObjectIdentifier, Time
 from bacpypes3.vendor import get_vendor_info
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 
@@ -41,6 +46,7 @@ pytestmark = pytest.mark.loopback
 
 DEVICE_INSTANCE = 9007
 CLIENT_ID = f"client_{DEVICE_INSTANCE}"
+TRANSITION_OF_STATE = {"normal": 2, "fault": 1}
 
 
 def _free_udp_ports(count: int) -> list[int]:
@@ -62,6 +68,7 @@ class AlarmingDevice(Application):
     """Keeps an alarm table and answers one object per page."""
 
     alarms: dict[str, dict[str, Any]]
+    acknowledgments: list[tuple[str, str, int, str]]
 
     async def do_GetEventInformationRequest(self, apdu: GetEventInformationRequest) -> None:
         keys = list(self.alarms)
@@ -86,6 +93,18 @@ class AlarmingDevice(Application):
                 listOfEventSummaries=summaries, moreEvents=start + 1 < len(keys), context=apdu
             )
         )
+
+    async def do_AcknowledgeAlarmRequest(self, apdu: AcknowledgeAlarmRequest) -> None:
+        key = str(apdu.eventObjectIdentifier)
+        state = str(apdu.eventStateAcknowledged)
+        transition = TRANSITION_OF_STATE.get(state, 0)
+        minute = apdu.timestamp.datetime.time[1]
+        self.acknowledgments.append((key, state, minute, str(apdu.acknowledgmentSource)))
+        if minute != transition + 1:
+            raise ExecutionError("services", "invalidTimestamp")
+        self.alarms[key]["acked"][transition] = 1
+        await self.response(SimpleAckPDU(context=apdu))
+
 
 def _device(cls: type[Application], port: int) -> Application:
     vendor_info = get_vendor_info(999)
@@ -160,13 +179,14 @@ async def loopback(tmp_path) -> AsyncIterator[Any]:
         await hass.async_stop(force=True)
 
 
-async def test_alarms_are_read_page_by_page(loopback) -> None:
+async def test_alarms_are_read_page_by_page_and_acknowledged(loopback) -> None:
     device = loopback.start(AlarmingDevice)
     device.alarms = {
         "binary-input,0": {"state": "offnormal", "acked": [0, 1, 1]},
         "analog-input,1": {"state": "high-limit", "acked": [0, 0, 1]},
         "analog-value,2": {"state": "normal", "acked": [1, 1, 0]},
     }
+    device.acknowledgments = []
 
     await loopback.monitor.request(CLIENT_ID)
     alarms = loopback.monitor.alarms(CLIENT_ID)
@@ -179,8 +199,44 @@ async def test_alarms_are_read_page_by_page(loopback) -> None:
     assert alarms[0].time == "2026-12-11T10:01:00"
     assert loopback.monitor.snapshot(CLIENT_ID)["complete"] is True
 
+    result = await loopback.monitor.async_acknowledge(CLIENT_ID, None)
+
+    assert result["acknowledged"] == [
+        "binary-input,0 to-offnormal",
+        "analog-input,1 to-offnormal",
+        "analog-input,1 to-fault",
+        "analog-value,2 to-normal",
+    ]
+    assert device.acknowledgments == [
+        ("binary-input,0", "offnormal", 1, "Home Assistant"),
+        ("analog-input,1", "high-limit", 1, "Home Assistant"),
+        ("analog-input,1", "fault", 2, "Home Assistant"),
+        ("analog-value,2", "normal", 3, "Home Assistant"),
+    ]
+    assert all(not alarm.unacknowledged for alarm in loopback.monitor.alarms(CLIENT_ID))
+
+
+async def test_a_refused_acknowledgment_arrives_as_the_devices_error(loopback) -> None:
+    device = loopback.start(AlarmingDevice)
+    # The device keeps another timestamp for to-offnormal than it reports.
+    device.alarms = {"binary-input,0": {"state": "fault", "acked": [1, 0, 1]}}
+    device.acknowledgments = []
+    original = device.do_AcknowledgeAlarmRequest
+
+    async def _shifted(apdu: AcknowledgeAlarmRequest) -> None:
+        apdu.eventStateAcknowledged = EventState("offnormal")
+        await original(apdu)
+
+    device.do_AcknowledgeAlarmRequest = _shifted  # type: ignore[method-assign]
+    with pytest.raises(HomeAssistantError, match=r"binary-input,0 to-fault: .*invalid-timestamp"):
+        await loopback.monitor.async_acknowledge(CLIENT_ID, None)
+    assert len(device.acknowledgments) == 1
+
 
 async def test_a_device_without_the_service_is_recognised(loopback) -> None:
     loopback.start(Application)
     await loopback.monitor.request(CLIENT_ID)
     assert loopback.monitor.snapshot(CLIENT_ID)["supported"] is False
+    with pytest.raises(HomeAssistantError) as err:
+        await loopback.monitor.async_acknowledge(CLIENT_ID, None)
+    assert err.value.translation_key == "alarms_unsupported"

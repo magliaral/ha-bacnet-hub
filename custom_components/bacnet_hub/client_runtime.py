@@ -832,6 +832,10 @@ _DEVICE_FAILURE_MESSAGES = {
     "read_no_answer": "{target}: the device did not answer the read",
     "read_not_decodable": "{target}: the answer cannot be decoded ({reason})",
     "metadata_not_read": "{device}: the device did not answer the metadata read",
+    "alarms_not_read": "{device}: the device did not answer the alarm query",
+    "alarms_unsupported": "{device}: the device does not report its alarms",
+    "alarm_ack_rejected": "{target}: the device rejected the acknowledgment ({reason})",
+    "alarm_ack_no_answer": "{target}: the device did not answer the acknowledgment",
 }
 
 

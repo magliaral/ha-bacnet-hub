@@ -199,6 +199,20 @@
           "description": "BACnet-Priorität (3-16) für kommandierbare Properties. Ohne Angabe verwendet das Gerät seine tiefste Priorität 16. Die Prioritäten 1 und 2 (Life Safety) stehen nicht zur Verfügung."
         }
       }
+    },
+    "acknowledge_alarm": {
+      "name": "Alarm quittieren",
+      "description": "Quittiert die unquittierten Alarmübergänge von BACnet-Punkten, eines Objekts eines Geräts oder aller Objekte eines Geräts (auch mit der Alarm-Entität des Geräts als Ziel). Life-Safety-Alarme werden nicht quittiert. Administratoren vorbehalten. Liefert die quittierten und übersprungenen Übergänge zurück.",
+      "fields": {
+        "device": {
+          "name": "Gerät",
+          "description": "BACnet-Gerät, dessen Alarme quittiert werden, anstelle von Punkt-Entitäten als Ziel. Ohne Objekt alle seine Alarme."
+        },
+        "object": {
+          "name": "Objekt",
+          "description": "Objekt des Geräts, dessen Alarm quittiert wird, z. B. binary-input,0."
+        }
+      }
     }
   },
   "exceptions": {
@@ -222,6 +236,18 @@
     },
     "metadata_not_read": {
       "message": "{device}: Das Gerät hat auf das Lesen der Metadaten nicht geantwortet"
+    },
+    "alarms_not_read": {
+      "message": "{device}: Das Gerät hat die Alarmabfrage nicht beantwortet"
+    },
+    "alarms_unsupported": {
+      "message": "{device}: Das Gerät meldet seine Alarme nicht"
+    },
+    "alarm_ack_rejected": {
+      "message": "{target}: Das Gerät hat die Quittierung abgelehnt ({reason})"
+    },
+    "alarm_ack_no_answer": {
+      "message": "{target}: Das Gerät hat die Quittierung nicht beantwortet"
     }
   },
   "entity": {

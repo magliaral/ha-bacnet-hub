@@ -199,6 +199,20 @@
           "description": "BACnet priority (3-16) for commandable properties. Without one, the device uses its lowest priority 16. Priorities 1 and 2 (life safety) are not available."
         }
       }
+    },
+    "acknowledge_alarm": {
+      "name": "Acknowledge alarm",
+      "description": "Acknowledges the unacknowledged alarm transitions of BACnet points, of one object of a device, or of all objects of a device (also with the device's alarm entity as target). Life-safety alarms are not acknowledged. Reserved for administrators. Returns the acknowledged and skipped transitions.",
+      "fields": {
+        "device": {
+          "name": "Device",
+          "description": "BACnet device whose alarms are acknowledged, instead of point entities as target. Without an object, all its alarms."
+        },
+        "object": {
+          "name": "Object",
+          "description": "Object of the device whose alarm is acknowledged, e.g. binary-input,0."
+        }
+      }
     }
   },
   "exceptions": {
@@ -222,6 +236,18 @@
     },
     "metadata_not_read": {
       "message": "{device}: the device did not answer the metadata read"
+    },
+    "alarms_not_read": {
+      "message": "{device}: the device did not answer the alarm query"
+    },
+    "alarms_unsupported": {
+      "message": "{device}: the device does not report its alarms"
+    },
+    "alarm_ack_rejected": {
+      "message": "{target}: the device rejected the acknowledgment ({reason})"
+    },
+    "alarm_ack_no_answer": {
+      "message": "{target}: the device did not answer the acknowledgment"
     }
   },
   "entity": {

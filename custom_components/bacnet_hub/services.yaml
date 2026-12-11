@@ -157,3 +157,25 @@ write_property:
           min: 3
           max: 16
           mode: box
+
+acknowledge_alarm:
+  name: Alarm quittieren
+  description: Quittiert die unquittierten Alarmübergänge von BACnet-Punkten, eines Objekts eines Geräts oder aller Objekte eines Geräts (auch mit der Alarm-Entität des Geräts als Ziel). Life-Safety-Alarme werden nicht quittiert. Administratoren vorbehalten. Liefert die quittierten und übersprungenen Übergänge zurück.
+  target:
+    entity:
+      integration: bacnet_hub
+  fields:
+    device:
+      name: Gerät
+      description: BACnet-Gerät, dessen Alarme quittiert werden, anstelle von Punkt-Entitäten als Ziel. Ohne Objekt alle seine Alarme.
+      required: false
+      selector:
+        device:
+          integration: bacnet_hub
+    object:
+      name: Objekt
+      description: Objekt des Geräts, dessen Alarm quittiert wird, z. B. binary-input,0.
+      required: false
+      example: binary-input,0
+      selector:
+        text:

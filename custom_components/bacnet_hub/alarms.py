@@ -19,6 +19,9 @@ in-alarm flag is set count as well, also for devices without the service.
 After the first answer of a device since the start, every change of an
 object's event state or of its unacknowledged transitions fires the
 ``bacnet_hub_alarm`` event.
+
+``AlarmMonitor.async_acknowledge`` acknowledges the unacknowledged
+transitions of objects, one AcknowledgeAlarm each, never repeated.
 """
 
 from __future__ import annotations
@@ -35,6 +38,7 @@ from bacpypes3.apdu import ErrorRejectAbortNack
 from homeassistant.components.binary_sensor import BinarySensorDeviceClass, BinarySensorEntity
 from homeassistant.components.sensor import SensorEntity
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_connect, async_dispatcher_send
@@ -46,6 +50,8 @@ from .client_runtime import (
     _client_device_info,
     _client_instance_for,
     _client_points_get,
+    _cov_process_identifier,
+    _device_failure,
     _doi_entity_id,
     _point_platform,
     _point_unique_id,
@@ -54,12 +60,17 @@ from .client_runtime import (
     alarm_flag_signal,
     point_in_alarm,
 )
-from .const import DOMAIN, POINT_MISSING_KEY, client_display_name
+from .const import CONF_INSTANCE, DOMAIN, POINT_MISSING_KEY, client_display_name
 from .helpers.tasks import create_logged_task
+from .protocol.errors import FailureKind, classify
 from .protocol.events import (
+    FAULT,
+    LIFE_SAFETY_ALARM,
     NORMAL,
+    TRANSITIONS,
     EventInformationUnsupported,
     EventSummary,
+    acknowledge_alarm,
     read_event_information,
     timestamp_text,
 )
@@ -73,9 +84,14 @@ ALARM_TRIGGER_SECONDS = 2.0
 ALARM_BACKOFF_MAX_SECONDS = 1800.0
 MAX_LISTED_ALARMS = 50
 EVENT_ALARM = f"{DOMAIN}_alarm"
+ACK_SOURCE = "Home Assistant"
+# Life safety (fire, smoke control) is acknowledged where the alarm system
+# is operated, not from Home Assistant.
+LIFE_SAFETY_TYPES = frozenset({"life-safety-point", "life-safety-zone"})
 KEY_ALARM_MONITOR = "alarm_monitor"
 # Translation keys of the device alarm entities.
 ALARM_KEY, ACTIVE_ALARMS_KEY = "alarm", "active_alarms"
+DEVICE_ALARM_KEYS = frozenset({ALARM_KEY, ACTIVE_ALARMS_KEY})
 
 
 class AlarmsNotRead(Exception):
@@ -88,6 +104,13 @@ def alarm_monitor(hass: HomeAssistant, entry_id: str) -> AlarmMonitor | None:
 
 def alarm_signal(entry_id: str, client_id: str) -> str:
     return f"{DOMAIN}_alarms_{entry_id}_{client_id}"
+
+
+def is_life_safety(summary: EventSummary) -> bool:
+    return (
+        str(summary.object_identifier[0]) in LIFE_SAFETY_TYPES
+        or summary.event_state == LIFE_SAFETY_ALARM
+    )
 
 
 @dataclass(frozen=True)
@@ -144,6 +167,9 @@ class _Device:
     # Delay of the next retry after a query without an answer; above
     # ALARM_POLL_SECONDS while the device does not answer.
     retry_delay: float = ALARM_POLL_SECONDS
+    # The last off-normal event state seen per listed object, to acknowledge
+    # its to-offnormal transition after it returned to normal.
+    offnormal: dict[str, str] = field(default_factory=dict)
     runs: int = 0
     failed_runs: int = 0
     last_run: float | None = None
@@ -163,6 +189,7 @@ class AlarmMonitor:
         self._timers: dict[str, Callable[[], None]] = {}
         self._due: dict[str, float] = {}
         self._locks: dict[str, asyncio.Lock] = {}
+        self._ack_locks: dict[str, asyncio.Lock] = {}
         # A requested query that has not started yet; joined by new requests.
         self._waiting: dict[str, _Pending] = {}
         self._tasks: set[asyncio.Task[None]] = set()
@@ -351,6 +378,11 @@ class AlarmMonitor:
         device.summaries = new
         device.complete = complete
         device.answered = True
+        offnormal = {key: state for key, state in device.offnormal.items() if key in new}
+        for key, summary in new.items():
+            if summary.event_state not in (NORMAL, FAULT):
+                offnormal[key] = summary.event_state
+        device.offnormal = offnormal
 
     def _fire(
         self,
@@ -461,6 +493,153 @@ class AlarmMonitor:
             "active": sum(alarm.active for alarm in alarms),
             "unacknowledged": sum(bool(alarm.unacknowledged) for alarm in alarms),
         }
+
+    # ----- acknowledgment
+
+    async def async_acknowledge(
+        self, client_id: str, objects: list[str] | None
+    ) -> dict[str, Any]:
+        """Acknowledge every unacknowledged transition of the objects (of
+        all objects of the device for None), then query the device again.
+
+        The device's current timestamps are read first: AcknowledgeAlarm
+        names the transition by its timestamp. Life-safety alarms are never
+        acknowledged; naming one fails the call, the device-wide call skips
+        them. Each transition gets exactly one request; calls for the same
+        device run one after the other, so two calls cannot both send it.
+        ``complete`` is False when the device listed more alarms than the
+        hub reads.
+        """
+        label = self._device_label(client_id)
+        if objects is not None:
+            objects = list(dict.fromkeys(objects))
+            refused = sorted(key for key in objects if key.split(",")[0] in LIFE_SAFETY_TYPES)
+            if refused:
+                raise _life_safety_refused(refused)
+        async with self._ack_locks.setdefault(client_id, asyncio.Lock()):
+            outcome, failures = await self._acknowledge_device(client_id, label, objects)
+        if outcome["acknowledged"]:
+            task = self.request(client_id, RequestClass.INTERACTIVE)
+            if task is not None:
+                await asyncio.shield(task)
+        if failures:
+            raise HomeAssistantError("; ".join(str(failure) for failure in failures)) from (
+                failures[0]
+            )
+        return outcome
+
+    async def _acknowledge_device(
+        self, client_id: str, label: str, objects: list[str] | None
+    ) -> tuple[dict[str, Any], list[HomeAssistantError]]:
+        self._check_running(label)
+        target = self._target(client_id)
+        if target is None:
+            raise _device_failure("alarms_not_read", device=label)
+        app, address = target
+        # Under the query lock: the answer updates the entities as a query
+        # does, in order.
+        async with self._locks.setdefault(client_id, asyncio.Lock()):
+            try:
+                with request_class(RequestClass.INTERACTIVE):
+                    summaries, complete = await read_event_information(app, address)
+            except EventInformationUnsupported as err:
+                raise _device_failure("alarms_unsupported", device=label) from err
+            except (PeerSilentError, RequestDropped, ErrorRejectAbortNack, TimeoutError, TypeError) as err:
+                raise _device_failure("alarms_not_read", device=label) from err
+            self._check_running(label)
+            device = self._devices.setdefault(client_id, _Device())
+            if device.supported is False:
+                # It answered after all: query it again from now on.
+                self.reset(client_id)
+            self._apply(client_id, device, summaries, complete)
+            async_dispatcher_send(self._hass, alarm_signal(self._entry_id, client_id))
+        by_object = {str(summary.object_identifier): summary for summary in summaries}
+        if objects is None:
+            chosen = list(by_object.values())
+        else:
+            chosen = [by_object[key] for key in objects if key in by_object]
+            refused = sorted(str(s.object_identifier) for s in chosen if is_life_safety(s))
+            if refused:
+                raise _life_safety_refused(refused)
+        offnormal = device.offnormal
+        pid = self._process_identifier()
+        acknowledged: list[str] = []
+        skipped: list[str] = []
+        failures: list[HomeAssistantError] = []
+        for summary in chosen:
+            key = str(summary.object_identifier)
+            if is_life_safety(summary):
+                if summary.unacknowledged:
+                    skipped.append(key)
+                continue
+            for transition, acked in enumerate(summary.acknowledged):
+                if acked:
+                    continue
+                # The entry may unload meanwhile: send nothing more then.
+                self._check_running(label)
+                name = f"{key} {TRANSITIONS[transition]}"
+                failure = await self._acknowledge(
+                    app, address, summary, transition, name, pid, offnormal.get(key)
+                )
+                if failure is None:
+                    acknowledged.append(name)
+                    _LOGGER.debug("Acknowledged %s of %s", name, client_id)
+                else:
+                    _LOGGER.warning("BACnet alarm acknowledgment failed on %s: %s", label, failure)
+                    failures.append(failure)
+        outcome = {"acknowledged": acknowledged, "skipped": skipped, "complete": complete}
+        return outcome, failures
+
+    @staticmethod
+    async def _acknowledge(
+        app: Any,
+        address: str,
+        summary: EventSummary,
+        transition: int,
+        name: str,
+        pid: int,
+        offnormal_state: str | None,
+    ) -> HomeAssistantError | None:
+        """Send one AcknowledgeAlarm; the failure, or None."""
+        if summary.timestamps[transition] is None:
+            return _device_failure("alarm_ack_rejected", target=name, reason="no timestamp")
+        try:
+            with request_class(RequestClass.INTERACTIVE):
+                await acknowledge_alarm(
+                    app,
+                    address,
+                    summary,
+                    transition,
+                    process_identifier=pid,
+                    source=ACK_SOURCE,
+                    offnormal_state=offnormal_state,
+                )
+        except (PeerSilentError, RequestDropped, ErrorRejectAbortNack, TimeoutError) as err:
+            # classify: no answer for the throttle's refusals as well.
+            if classify(err) is FailureKind.NO_ANSWER:
+                return _device_failure("alarm_ack_no_answer", target=name)
+            return _device_failure("alarm_ack_rejected", target=name, reason=str(err))
+        except (TypeError, ValueError):
+            # The request could not be encoded; nothing was sent.
+            return _device_failure("alarm_ack_rejected", target=name, reason="not encodable")
+        return None
+
+    def _check_running(self, label: str) -> None:
+        if self._stopped:
+            raise HomeAssistantError(f"{label}: BACnet hub not running")
+
+    def _process_identifier(self) -> int:
+        entry = self._hass.config_entries.async_get_entry(self._entry_id)
+        merged = {**(entry.data or {}), **(entry.options or {})} if entry is not None else {}
+        return _cov_process_identifier(merged.get(CONF_INSTANCE))
+
+
+def _life_safety_refused(objects: list[str]) -> ServiceValidationError:
+    return ServiceValidationError(
+        f"{', '.join(objects)}: life-safety alarms are acknowledged at the "
+        "alarm system, not from Home Assistant"
+    )
+
 
 def _event_key(summary: EventSummary | None) -> tuple[str, tuple[str, ...]]:
     if summary is None:

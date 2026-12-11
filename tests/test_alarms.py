@@ -1,4 +1,5 @@
-"""Alarms: schedule, events and entities."""
+"""Alarms: schedule, events, entities, acknowledgment and the
+acknowledge_alarm service."""
 
 from __future__ import annotations
 
@@ -7,7 +8,9 @@ import logging
 from types import SimpleNamespace
 from typing import Any
 
+import attr
 import pytest
+import voluptuous as vol
 from bacpypes3.apdu import (
     AbortPDU,
     AbortReason,
@@ -30,13 +33,18 @@ from bacpypes3.basetypes import (
 )
 from bacpypes3.primitivedata import Date, ObjectIdentifier, Time
 from bacpypes3.vendor import get_vendor_info
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.auth import models as auth_models
+from homeassistant.auth.const import GROUP_ID_ADMIN, GROUP_ID_USER
+from homeassistant.auth.permissions import system_policies
+from homeassistant.core import Context, HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError, Unauthorized
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_connect, async_dispatcher_send
 from homeassistant.helpers.entity import EntityCategory
 
 import custom_components.bacnet_hub.alarms as alarms_module
+import custom_components.bacnet_hub.services as services_module
 from custom_components.bacnet_hub.alarms import (
     ALARM_BACKOFF_MAX_SECONDS,
     ALARM_FIRST_RUN_SECONDS,
@@ -52,10 +60,11 @@ from custom_components.bacnet_hub.alarms import (
     alarm_signal,
 )
 from custom_components.bacnet_hub.client_runtime import _client_points_set, alarm_flag_signal
-from custom_components.bacnet_hub.const import DOMAIN, POINT_MISSING_KEY
+from custom_components.bacnet_hub.const import DOMAIN, KEY_CLIENT_POINT_ENTITIES, POINT_MISSING_KEY
 from custom_components.bacnet_hub.protocol import throttle as throttle_module
 from custom_components.bacnet_hub.protocol.events import TRANSITIONS, timestamp_text, transition_into
 from custom_components.bacnet_hub.protocol.throttle import PeerSilentError, RequestClass
+from custom_components.bacnet_hub.services import SERVICE_ACKNOWLEDGE_ALARM_SCHEMA, async_setup_services
 
 ENTRY = "entry1"
 CLIENT = "client_5"
@@ -636,3 +645,435 @@ async def test_entities_follow_the_in_alarm_flag_at_once(env) -> None:
     _client_points_set(env.hass, ENTRY, CLIENT, {"bi_0": {**bi, "status_flags": ["in-alarm"]}})
     await env.hass.async_block_till_done()
     assert alarm.is_on is True
+
+
+# ----- acknowledgment
+
+
+async def test_acknowledge_sends_one_request_per_unacknowledged_transition(env) -> None:
+    env.device.alarm("analog-input,1", "high-limit", acked=(False, False, True))
+    env.device.alarm("binary-input,0", "normal", acked=(False, True, False))
+    env.device.alarm("binary-value,3", "offnormal", acked=(True, True, True))
+    await _query(env)
+    env.device.requests.clear()
+    env.device.classes.clear()
+
+    result = await env.monitor.async_acknowledge(CLIENT, None)
+
+    assert result == {
+        "acknowledged": [
+            "analog-input,1 to-offnormal",
+            "analog-input,1 to-fault",
+            "binary-input,0 to-offnormal",
+            "binary-input,0 to-normal",
+        ],
+        "skipped": [],
+        "complete": True,
+    }
+    assert env.device.acks() == [
+        ("analog-input,1", "high-limit"),
+        ("analog-input,1", "fault"),
+        ("binary-input,0", "offnormal"),
+        ("binary-input,0", "normal"),
+    ]
+    assert all(apdu.acknowledgingProcessIdentifier == 8123 for apdu in env.device.requests[1:5])
+    assert all(str(apdu.acknowledgmentSource) == "Home Assistant" for apdu in env.device.requests[1:5])
+    # Read first, then the acknowledgments, then a fresh query; all of them
+    # interactive.
+    assert isinstance(env.device.requests[0], GetEventInformationRequest)
+    assert isinstance(env.device.requests[-1], GetEventInformationRequest)
+    assert set(env.device.classes) == {RequestClass.INTERACTIVE}
+    await env.hass.async_block_till_done()
+    assert {event["object"]: event["unacknowledged"] for event in env.events} == {
+        "analog-input,1": [],
+        "binary-input,0": [],
+    }
+    assert {alarm.object for alarm in env.monitor.alarms(CLIENT)} == {"analog-input,1", "binary-value,3"}
+
+
+async def test_acknowledge_only_the_named_objects(env) -> None:
+    env.device.alarm("analog-input,1", "high-limit")
+    env.device.alarm("binary-input,0")
+    result = await env.monitor.async_acknowledge(CLIENT, ["binary-input,0", "binary-input,9"])
+    assert result["acknowledged"] == ["binary-input,0 to-offnormal"]
+    assert env.device.acks() == [("binary-input,0", "offnormal")]
+
+
+async def test_nothing_to_acknowledge_sends_no_acknowledgment(env) -> None:
+    env.device.alarm("binary-input,0", acked=(True, True, True))
+    assert await env.monitor.async_acknowledge(CLIENT, None) == {
+        "acknowledged": [],
+        "skipped": [],
+        "complete": True,
+    }
+    assert len(env.device.requests) == 1
+
+
+async def test_life_safety_alarms_are_never_acknowledged(env) -> None:
+    env.device.alarm("life-safety-point,1", "life-safety-alarm")
+    env.device.alarm("life-safety-zone,2", "offnormal")
+    env.device.alarm("life-safety-zone,3", "offnormal", acked=(True, True, True))
+    # Another object type in the life-safety alarm state.
+    env.device.alarm("multi-state-input,4", "life-safety-alarm")
+    env.device.alarm("binary-input,0")
+    result = await env.monitor.async_acknowledge(CLIENT, None)
+    # Only those that wait for an acknowledgment count as skipped.
+    assert result["skipped"] == ["life-safety-point,1", "life-safety-zone,2", "multi-state-input,4"]
+    assert env.device.acks() == [("binary-input,0", "offnormal")]
+
+    env.device.requests.clear()
+    with pytest.raises(ServiceValidationError):
+        await env.monitor.async_acknowledge(CLIENT, ["multi-state-input,4", "binary-input,0"])
+    assert env.device.acks() == []
+
+
+@pytest.mark.parametrize("objid", ["life-safety-point,7", "life-safety-zone,8"])
+async def test_a_named_life_safety_object_is_refused_before_asking(env, objid) -> None:
+    # Not in alarm, so the device would not list it.
+    with pytest.raises(ServiceValidationError):
+        await env.monitor.async_acknowledge(CLIENT, [objid])
+    assert env.device.requests == []
+
+
+async def test_after_a_return_to_normal_the_last_off_normal_state_is_acknowledged(env) -> None:
+    env.device.alarm("analog-input,1", "high-limit", acked=(False, True, True))
+    env.device.alarm("analog-input,2", "normal", acked=(False, True, False))
+    await _query(env)
+    env.device.objects["analog-input,1"]["state"] = "normal"
+    env.device.objects["analog-input,1"]["acked"][2] = False
+    await _query(env)
+    await env.monitor.async_acknowledge(CLIENT, None)
+    assert env.device.acks() == [
+        ("analog-input,1", "high-limit"),
+        ("analog-input,1", "normal"),
+        # Never seen off normal: offnormal stands for all off-normal states.
+        ("analog-input,2", "offnormal"),
+        ("analog-input,2", "normal"),
+    ]
+    # Objects no longer listed are forgotten.
+    assert env.monitor._devices[CLIENT].offnormal == {}
+
+
+async def test_the_acknowledgment_read_updates_the_alarms(env) -> None:
+    env.device.alarm("binary-input,0")
+    await _query(env)
+    signals: list[str] = []
+    async_dispatcher_connect(env.hass, alarm_signal(ENTRY, CLIENT), lambda: signals.append("alarms"))
+    del env.device.objects["binary-input,0"]  # acknowledged at the device
+    result = await env.monitor.async_acknowledge(CLIENT, None)
+    await env.hass.async_block_till_done()
+    assert result["acknowledged"] == []
+    assert _states(env) == []
+    assert signals == ["alarms"]
+    assert [event["event_state"] for event in env.events] == ["normal"]
+
+
+async def test_the_acknowledgment_read_remembers_the_off_normal_state(env) -> None:
+    env.device.alarm("analog-input,1", "high-limit")
+    env.device.ack_errors["analog-input,1 to-offnormal"] = AbortPDU(False, 1, AbortReason.noResponse)
+    with pytest.raises(HomeAssistantError):
+        await env.monitor.async_acknowledge(CLIENT, None)
+    # Back to normal before the next try; no query in between.
+    env.device.objects["analog-input,1"]["state"] = "normal"
+    env.device.ack_errors.clear()
+    await env.monitor.async_acknowledge(CLIENT, None)
+    assert env.device.acks() == [("analog-input,1", "high-limit"), ("analog-input,1", "high-limit")]
+
+
+async def test_named_objects_are_acknowledged_once(env) -> None:
+    env.device.alarm("binary-input,0")
+    result = await env.monitor.async_acknowledge(CLIENT, ["binary-input,0", "binary-input,0"])
+    assert result["acknowledged"] == ["binary-input,0 to-offnormal"]
+    assert env.device.acks() == [("binary-input,0", "offnormal")]
+
+
+async def test_overlapping_acknowledgments_send_each_transition_once(env) -> None:
+    env.device.alarm("binary-input,0")
+    env.device.alarm("analog-input,1", "high-limit")
+    answer = env.device.request
+
+    async def _request(apdu: Any) -> Any:
+        await asyncio.sleep(0)  # the other call runs meanwhile
+        return await answer(apdu)
+
+    env.device.request = _request
+    first, second = await asyncio.gather(
+        env.monitor.async_acknowledge(CLIENT, None), env.monitor.async_acknowledge(CLIENT, None)
+    )
+    assert env.device.acks() == [("binary-input,0", "offnormal"), ("analog-input,1", "high-limit")]
+    assert first["acknowledged"] and not second["acknowledged"]
+
+
+async def test_a_transition_without_timestamp_is_not_acknowledged(env) -> None:
+    env.device.alarm("binary-input,0", "fault", acked=(True, False, True))
+    env.device.alarm("analog-input,1", "high-limit")
+    # A short list: no timestamp for to-fault.
+    env.device.objects["binary-input,0"]["stamps"] = [stamp(1)]
+    with pytest.raises(HomeAssistantError) as err:
+        await env.monitor.async_acknowledge(CLIENT, None)
+    assert err.value.__cause__.translation_key == "alarm_ack_rejected"
+    assert "no timestamp" in str(err.value)
+    assert env.device.acks() == [("analog-input,1", "high-limit")]
+
+
+async def test_an_acknowledgment_that_cannot_be_encoded_does_not_stop_the_others(env) -> None:
+    env.device.alarm("binary-input,0")
+    env.device.alarm("analog-input,1", "high-limit")
+    env.device.ack_errors["binary-input,0 to-offnormal"] = ValueError("bad value")
+    with pytest.raises(HomeAssistantError, match="not encodable"):
+        await env.monitor.async_acknowledge(CLIENT, None)
+    assert env.device.acks() == [("binary-input,0", "offnormal"), ("analog-input,1", "high-limit")]
+
+
+async def test_no_acknowledgment_after_the_monitor_stopped(env) -> None:
+    env.device.alarm("binary-input,0")
+    env.device.alarm("analog-input,1", "high-limit")
+    answer = env.device.request
+
+    async def _request(apdu: Any) -> Any:
+        result = await answer(apdu)
+        if isinstance(apdu, AcknowledgeAlarmRequest):
+            env.monitor.stop()  # the entry unloads during the call
+        return result
+
+    env.device.request = _request
+    with pytest.raises(HomeAssistantError, match="not running"):
+        await env.monitor.async_acknowledge(CLIENT, None)
+    assert env.device.acks() == [("binary-input,0", "offnormal")]
+
+
+async def test_an_incomplete_answer_is_reported(env) -> None:
+    env.device.alarm("binary-input,0")
+    env.device.alarm("analog-input,1", "high-limit")
+    env.device.stuck = True
+    result = await env.monitor.async_acknowledge(CLIENT, None)
+    assert result["complete"] is False
+    assert result["acknowledged"] == ["binary-input,0 to-offnormal"]
+
+
+async def test_a_device_that_answers_the_acknowledgment_read_is_asked_again(env) -> None:
+    env.device.error = RejectPDU(reason=RejectReason.unrecognizedService)
+    await _query(env)
+    assert env.monitor.snapshot(CLIENT)["supported"] is False
+    env.device.error = None
+    env.device.alarm("binary-input,0")
+    await env.monitor.async_acknowledge(CLIENT, None)
+    await env.hass.async_block_till_done()
+    assert env.monitor.snapshot(CLIENT)["supported"] is True
+    assert _states(env) == [("binary-input,0", "offnormal", ())]
+
+
+async def test_a_refused_acknowledgment_is_reported_and_not_repeated(env, caplog) -> None:
+    env.device.alarm("analog-input,1", "high-limit")
+    env.device.alarm("binary-input,0")
+    env.device.ack_errors["analog-input,1 to-offnormal"] = Error(
+        service_choice=0, errorClass="services", errorCode="invalidTimestamp"
+    )
+    with pytest.raises(HomeAssistantError) as err:
+        await env.monitor.async_acknowledge(CLIENT, None)
+    assert str(err.value) == (
+        "analog-input,1 to-offnormal: the device rejected the acknowledgment (services: invalid-timestamp)"
+    )
+    assert err.value.__cause__.translation_key == "alarm_ack_rejected"
+    # The other alarm is acknowledged; each transition got one request.
+    assert env.device.acks() == [("analog-input,1", "high-limit"), ("binary-input,0", "offnormal")]
+    [record] = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert "invalid-timestamp" in record.getMessage()
+    assert "OPTA" in record.getMessage()
+    assert ADDRESS not in record.getMessage()
+
+
+@pytest.mark.parametrize("error", [AbortPDU(False, 1, AbortReason.noResponse), TimeoutError(), PeerSilentError(30.0)])
+async def test_an_unanswered_acknowledgment_is_not_repeated(env, error) -> None:
+    env.device.alarm("binary-input,0")
+    env.device.ack_errors["binary-input,0 to-offnormal"] = error
+    with pytest.raises(HomeAssistantError) as err:
+        await env.monitor.async_acknowledge(CLIENT, None)
+    assert err.value.__cause__.translation_key == "alarm_ack_no_answer"
+    assert env.device.acks() == [("binary-input,0", "offnormal")]
+    # No fresh query without an acknowledgment.
+    assert len(env.device.requests) == 2
+
+
+@pytest.mark.parametrize(
+    ("error", "key"),
+    [
+        (RejectPDU(reason=RejectReason.unrecognizedService), "alarms_unsupported"),
+        (PeerSilentError(30.0), "alarms_not_read"),
+        (AbortPDU(False, 1, AbortReason.noResponse), "alarms_not_read"),
+    ],
+)
+async def test_acknowledge_needs_the_current_alarms(env, error, key) -> None:
+    env.device.error = error
+    with pytest.raises(HomeAssistantError) as err:
+        await env.monitor.async_acknowledge(CLIENT, None)
+    assert err.value.translation_key == key
+    assert "OPTA" in str(err.value)
+    assert env.device.acks() == []
+
+
+# ----- service
+
+
+def _user(group_id: str, policy: dict[str, Any]) -> auth_models.User:
+    return auth_models.User(
+        name=group_id,
+        is_owner=False,
+        is_active=True,
+        system_generated=False,
+        groups=[auth_models.Group(id=group_id, name=group_id, policy=policy)],
+        perm_lookup=None,
+    )
+
+
+USERS = {
+    "admin": _user(GROUP_ID_ADMIN, system_policies.ADMIN_POLICY),
+    "user": _user(GROUP_ID_USER, system_policies.USER_POLICY),
+}
+
+
+class FakePoint:
+    def __init__(self, entity_id: str, object_type: str, instance: int) -> None:
+        self.entity_id = entity_id
+        self._entry_id = ENTRY
+        self._client_id = CLIENT
+        self._point = {"object_type": object_type, "object_instance": instance}
+
+    def _get_point(self) -> dict[str, Any]:
+        return dict(self._point)
+
+
+@pytest.fixture
+async def svc(env, monkeypatch):
+    async def _get_user(user_id: str) -> auth_models.User | None:
+        return USERS.get(user_id)
+
+    env.hass.auth = SimpleNamespace(async_get_user=_get_user)  # type: ignore[assignment]
+    env.hass.data[DOMAIN][KEY_CLIENT_POINT_ENTITIES] = {
+        "binary_sensor.bi_0": FakePoint("binary_sensor.bi_0", "binary-input", 0),
+        "sensor.ai_1": FakePoint("sensor.ai_1", "analog-input", 1),
+    }
+    devices = {
+        "dev_client": SimpleNamespace(
+            identifiers={(DOMAIN, CLIENT)}, config_entries={ENTRY}, name="OPTA", name_by_user=None
+        )
+    }
+    monkeypatch.setattr(
+        services_module.dr,
+        "async_get",
+        lambda hass: SimpleNamespace(async_get=devices.get),
+    )
+    async_setup_services(env.hass)
+    env.device.alarm("binary-input,0")
+    env.device.alarm("analog-input,1", "high-limit")
+    env.device.alarm("binary-value,4")
+    return env
+
+
+async def _acknowledge(env: SimpleNamespace, data: dict[str, Any], user: str | None = "admin") -> Any:
+    return await env.hass.services.async_call(
+        DOMAIN,
+        "acknowledge_alarm",
+        data,
+        blocking=True,
+        return_response=True,
+        context=Context(user_id=user),
+    )
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        {},
+        {"object": "binary-input,0"},
+        {"entity_id": "sensor.ai_1", "object": "binary-input,0"},
+        {"entity_id": "sensor.ai_1", "device": "dev_client"},
+    ],
+)
+def test_acknowledge_needs_points_or_a_device(data: dict[str, Any]) -> None:
+    with pytest.raises(vol.Invalid):
+        SERVICE_ACKNOWLEDGE_ALARM_SCHEMA(data)
+
+
+@pytest.mark.parametrize(
+    "data",
+    [{"entity_id": "sensor.ai_1"}, {"device": "dev_client"}, {"device": "dev_client", "object": "binary-input,0"}],
+)
+def test_acknowledge_takes_points_a_device_or_its_object(data: dict[str, Any]) -> None:
+    assert SERVICE_ACKNOWLEDGE_ALARM_SCHEMA(data).keys() == data.keys()
+
+
+async def test_acknowledge_is_for_administrators(svc) -> None:
+    with pytest.raises(Unauthorized):
+        await _acknowledge(svc, {"device": "dev_client"}, user="user")
+    assert svc.device.requests == []
+    await _acknowledge(svc, {"device": "dev_client", "object": "binary-input,0"}, user="admin")
+    await _acknowledge(svc, {"device": "dev_client", "object": "analog-input,1"}, user=None)  # automation
+    assert svc.device.acks() == [("binary-input,0", "offnormal"), ("analog-input,1", "high-limit")]
+
+
+async def test_acknowledge_a_whole_device(svc) -> None:
+    response = await _acknowledge(svc, {"device": "dev_client"})
+    assert response == {
+        "devices": [
+            {
+                "device_instance": 5,
+                "acknowledged": [
+                    "binary-input,0 to-offnormal",
+                    "analog-input,1 to-offnormal",
+                    "binary-value,4 to-offnormal",
+                ],
+                "skipped": [],
+                "complete": True,
+            }
+        ]
+    }
+
+
+async def test_acknowledge_the_target_points_of_a_device_together(svc) -> None:
+    response = await _acknowledge(svc, {"entity_id": ["sensor.ai_1", "binary_sensor.bi_0"]})
+    assert response["devices"][0]["acknowledged"] == [
+        "binary-input,0 to-offnormal",
+        "analog-input,1 to-offnormal",
+    ]
+    # One read before, one after: the device is asked once for both points.
+    assert sum(isinstance(apdu, GetEventInformationRequest) for apdu in svc.device.requests) == 2
+
+
+async def test_the_device_alarm_entity_stands_for_the_whole_device(svc) -> None:
+    registry = er.async_get(svc.hass)
+    alarm = registry.async_get_or_create(
+        "binary_sensor", DOMAIN, f"{ENTRY}-{CLIENT}-alarm", suggested_object_id="opta_alarm",
+        translation_key="alarm",
+    )
+    # Linked directly: the fake device is unknown to the device registry.
+    registry.entities[alarm.entity_id] = attr.evolve(alarm, device_id="dev_client")
+    response = await _acknowledge(svc, {"entity_id": [alarm.entity_id, "sensor.ai_1"]})
+    assert response["devices"][0]["acknowledged"] == [
+        "binary-input,0 to-offnormal",
+        "analog-input,1 to-offnormal",
+        "binary-value,4 to-offnormal",
+    ]
+
+
+async def test_acknowledge_reports_unknown_targets(svc) -> None:
+    with pytest.raises(ServiceValidationError):
+        await _acknowledge(svc, {"entity_id": "sensor.other"})
+    with pytest.raises(ServiceValidationError):
+        await _acknowledge(svc, {"device": "dev_unknown"})
+    with pytest.raises(ServiceValidationError):
+        await _acknowledge(svc, {"device": "dev_client", "object": "no-such-type,1"})
+    assert svc.device.requests == []
+
+
+async def test_acknowledge_refuses_a_named_life_safety_object(svc) -> None:
+    svc.device.alarm("life-safety-zone,2")
+    with pytest.raises(ServiceValidationError):
+        await _acknowledge(svc, {"device": "dev_client", "object": "life-safety-zone,2"})
+    assert svc.device.acks() == []
+
+
+async def test_acknowledge_failures_fail_the_call(svc) -> None:
+    svc.device.error = PeerSilentError(30.0)
+    with pytest.raises(HomeAssistantError, match="did not answer the alarm query"):
+        await _acknowledge(svc, {"device": "dev_client"})

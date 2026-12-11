@@ -1,10 +1,11 @@
-"""Alarms and events of a device: GetEventInformation (ASHRAE 135, clause
-13.12).
+"""Alarms and events of a device: GetEventInformation and AcknowledgeAlarm
+(ASHRAE 135, clauses 13.5 and 13.12).
 
 ``read_event_information`` asks a device for the objects whose event state
 is not normal or that wait for an acknowledgment. The device answers in
 pages; each further page starts after the last object of the one before, at
-most ``MAX_PAGES`` pages.
+most ``MAX_PAGES`` pages. ``acknowledge_alarm`` acknowledges one transition
+of one object with exactly one request; the hub never repeats it.
 
 Requests are admitted with the caller's request class (see
 protocol.throttle).
@@ -16,15 +17,16 @@ from dataclasses import dataclass
 from typing import Any
 
 from bacpypes3.apdu import (
+    AcknowledgeAlarmRequest,
     ErrorPDU,
     GetEventInformationACK,
     GetEventInformationRequest,
     RejectPDU,
     RejectReason,
 )
-from bacpypes3.basetypes import ErrorCode, EventState, TimeStamp
+from bacpypes3.basetypes import DateTime, ErrorCode, EventState, TimeStamp
 from bacpypes3.pdu import Address
-from bacpypes3.primitivedata import ObjectIdentifier
+from bacpypes3.primitivedata import CharacterString, ObjectIdentifier
 
 from .errors import _error_class_and_code
 
@@ -36,6 +38,7 @@ TO_OFFNORMAL, TO_FAULT, TO_NORMAL = range(3)
 
 NORMAL = "normal"
 FAULT = "fault"
+LIFE_SAFETY_ALARM = "life-safety-alarm"
 
 
 class EventInformationUnsupported(Exception):
@@ -60,7 +63,7 @@ class EventSummary:
     object_identifier: ObjectIdentifier
     event_state: str
     # Per transition (TRANSITIONS order): acknowledged, its timestamp as the
-    # device sent it and its priority.
+    # device sent it (needed to acknowledge it) and its priority.
     acknowledged: tuple[bool, bool, bool]
     timestamps: tuple[TimeStamp | None, TimeStamp | None, TimeStamp | None]
     priorities: tuple[int | None, int | None, int | None]
@@ -132,6 +135,48 @@ async def read_event_information(
             return summaries, False
         last = page[-1].object_identifier
     return summaries, False
+
+
+async def acknowledge_alarm(
+    app: Any,
+    address: str,
+    summary: EventSummary,
+    transition: int,
+    *,
+    process_identifier: int,
+    source: str,
+    offnormal_state: str | None = None,
+) -> None:
+    """Acknowledge one transition of an object with exactly one request.
+
+    The device identifies the transition by the acknowledged event state
+    and checks the timestamp against its own. For to-offnormal the current
+    event state is sent while the object is still off normal (it may be
+    high-limit, low-limit or life-safety-alarm); after a return to normal
+    the device no longer tells which off-normal state it was:
+    ``offnormal_state``, the one the caller saw last, or else offnormal.
+    """
+    if transition == TO_NORMAL:
+        state = NORMAL
+    elif transition == TO_FAULT:
+        state = FAULT
+    elif summary.event_state not in (NORMAL, FAULT):
+        state = summary.event_state
+    else:
+        state = offnormal_state or "offnormal"
+    stamp = summary.timestamps[transition]
+    if stamp is None:
+        raise ValueError(f"{summary.object_identifier}: no timestamp for {TRANSITIONS[transition]}")
+    request = AcknowledgeAlarmRequest(
+        acknowledgingProcessIdentifier=int(process_identifier),
+        eventObjectIdentifier=summary.object_identifier,
+        eventStateAcknowledged=EventState(state),
+        timestamp=stamp,
+        acknowledgmentSource=CharacterString(source),
+        timeOfAcknowledgment=TimeStamp(datetime=DateTime.now()),
+        destination=Address(address),
+    )
+    await app.request(request)
 
 
 def timestamp_text(stamp: TimeStamp | None) -> str | int | None:

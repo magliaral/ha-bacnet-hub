@@ -1,5 +1,5 @@
 """Services on imported BACnet points and objects (release, out of service,
-reading and writing properties)."""
+reading and writing properties, acknowledging alarms)."""
 
 from __future__ import annotations
 
@@ -29,6 +29,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import target as target_helper
 from homeassistant.helpers.service import async_register_admin_service
 
+from .alarms import DEVICE_ALARM_KEYS, alarm_monitor
 from .client_runtime import (
     _WRITE_NOT_ENCODABLE,
     _client_instance_for,
@@ -78,6 +79,7 @@ ATTR_DEVICE = "device"
 ATTR_OBJECT = "object"
 ATTR_PROPERTY = "property"
 ATTR_ARRAY_INDEX = "array_index"
+SERVICE_ACKNOWLEDGE_ALARM = "acknowledge_alarm"
 _TARGET_FIELDS = tuple(str(key) for key in cv.ENTITY_SERVICE_FIELDS)
 
 
@@ -92,6 +94,32 @@ def _points_or_device_object(data: dict[str, Any]) -> dict[str, Any]:
     elif not has_targets:
         raise vol.Invalid("give target entities, or a device with an object")
     return data
+
+
+def _points_or_device(data: dict[str, Any]) -> dict[str, Any]:
+    """Target point entities, or a device with or without an object."""
+    has_targets = any(data.get(key) for key in _TARGET_FIELDS)
+    if data.get(ATTR_DEVICE):
+        if has_targets:
+            raise vol.Invalid("give target entities or a device, not both")
+    elif data.get(ATTR_OBJECT):
+        raise vol.Invalid("an object belongs to a device")
+    elif not has_targets:
+        raise vol.Invalid("give target entities, or a device")
+    return data
+
+
+SERVICE_ACKNOWLEDGE_ALARM_SCHEMA = vol.All(
+    vol.Schema(
+        {
+            vol.Remove("metadata"): dict,
+            **cv.ENTITY_SERVICE_FIELDS,
+            vol.Optional(ATTR_DEVICE): cv.string,
+            vol.Optional(ATTR_OBJECT): cv.string,
+        }
+    ),
+    _points_or_device,
+)
 
 
 _PROPERTY_FIELDS = {
@@ -362,9 +390,19 @@ def _point_entity_for(hass: HomeAssistant, entry_id: str, client_id: str, objid:
     return None
 
 
-async def _async_device_target(hass: HomeAssistant, data: dict[str, Any]) -> _PropertyTarget:
-    """The object of a device (bacnet_hub client device) the call names."""
-    device = dr.async_get(hass).async_get(data[ATTR_DEVICE])
+@dataclass(frozen=True)
+class _ClientDevice:
+    """A bacnet_hub client device the call names."""
+
+    entry_id: str
+    client_id: str
+    label: str
+    app: Any
+    address: str
+
+
+def _client_device(hass: HomeAssistant, device_id: str) -> _ClientDevice:
+    device = dr.async_get(hass).async_get(device_id)
     servers = hass.data.get(DOMAIN, {}).get("servers", {})
     client_id = entry_id = None
     if device is not None:
@@ -374,7 +412,7 @@ async def _async_device_target(hass: HomeAssistant, data: dict[str, Any]) -> _Pr
         )
         entry_id = next((eid for eid in device.config_entries if eid in servers), None)
     if client_id is None or entry_id is None:
-        raise ServiceValidationError(f"{data[ATTR_DEVICE]}: not a BACnet device of the hub")
+        raise ServiceValidationError(f"{device_id}: not a BACnet device of the hub")
     instance = _client_instance_for({}, client_id)
     name = (device.name_by_user or device.name) if device else None
     label = str(name or client_display_name(instance))
@@ -382,13 +420,29 @@ async def _async_device_target(hass: HomeAssistant, data: dict[str, Any]) -> _Pr
     address = _client_address(hass, entry_id, client_id, instance)
     if app is None or not address:
         raise HomeAssistantError(f"{label}: the device is not reachable through the hub yet")
+    return _ClientDevice(entry_id, client_id, label, app, address)
+
+
+async def _async_parse_object(device: _ClientDevice, text: str) -> Any:
+    """An object of the device, in its vendor context."""
     try:
-        objid = await app.parse_object_identifier(
-            data[ATTR_OBJECT], vendor_info=await app.get_vendor_info(device_address=Address(address))
+        return await device.app.parse_object_identifier(
+            text, vendor_info=await device.app.get_vendor_info(device_address=Address(device.address))
         )
     except (KeyError, TypeError, ValueError) as err:
-        raise ServiceValidationError(f"{label}: {data[ATTR_OBJECT]!r} is no BACnet object") from err
-    return _PropertyTarget(app, address, objid, _point_entity_for(hass, entry_id, client_id, objid))
+        raise ServiceValidationError(f"{device.label}: {text!r} is no BACnet object") from err
+
+
+async def _async_device_target(hass: HomeAssistant, data: dict[str, Any]) -> _PropertyTarget:
+    """The object of a device (bacnet_hub client device) the call names."""
+    device = _client_device(hass, data[ATTR_DEVICE])
+    objid = await _async_parse_object(device, data[ATTR_OBJECT])
+    return _PropertyTarget(
+        device.app,
+        device.address,
+        objid,
+        _point_entity_for(hass, device.entry_id, device.client_id, objid),
+    )
 
 
 async def _async_property_reference(target: _PropertyTarget, data: dict[str, Any]) -> tuple[Any, int | None]:
@@ -467,6 +521,59 @@ async def _async_point_entities(hass: HomeAssistant, entity_ids: set[str]) -> li
     if missing:
         raise ServiceValidationError(f"{', '.join(missing)}: not a loaded BACnet Hub point")
     return [entities[entity_id] for entity_id in sorted(entity_ids)]
+
+
+async def _async_acknowledge_alarms(hass: HomeAssistant, call: ServiceCall) -> ServiceResponse:
+    """Acknowledge the alarms of the target points, of a device's object or
+    of all objects of a device, one device after the other. A device's
+    alarm entity as target stands for all its objects."""
+    # (entry id, client id) -> objects; None for all objects of the device
+    wanted: dict[tuple[str, str], list[str] | None] = {}
+    if call.data.get(ATTR_DEVICE):
+        device = _client_device(hass, call.data[ATTR_DEVICE])
+        objects = None
+        if call.data.get(ATTR_OBJECT):
+            objects = [str(await _async_parse_object(device, call.data[ATTR_OBJECT]))]
+        wanted[(device.entry_id, device.client_id)] = objects
+    else:
+        entity_ids = await _async_extract_target_entity_ids(hass, call)
+        registry = er.async_get(hass)
+        for entity_id in sorted(entity_ids):
+            entry = registry.async_get(entity_id)
+            if (
+                entry is not None
+                and entry.platform == DOMAIN
+                and entry.translation_key in DEVICE_ALARM_KEYS
+                and entry.device_id is not None
+            ):
+                device = _client_device(hass, entry.device_id)
+                wanted[(device.entry_id, device.client_id)] = None
+                entity_ids.discard(entity_id)
+        for entity in await _async_point_entities(hass, entity_ids):
+            point = entity._get_point()
+            objid = f"{point.get('object_type')},{point.get('object_instance')}"
+            listed = wanted.setdefault((entity._entry_id, entity._client_id), [])
+            if listed is not None:
+                listed.append(str(ObjectIdentifier(objid)))
+    results: list[dict[str, Any]] = []
+    failures: list[Exception] = []
+    for (entry_id, client_id), objects in wanted.items():
+        monitor = alarm_monitor(hass, entry_id)
+        if monitor is None:
+            failures.append(HomeAssistantError(f"{client_id}: BACnet hub not running"))
+            continue
+        try:
+            outcome = await monitor.async_acknowledge(client_id, objects)
+        except HomeAssistantError as err:
+            failures.append(err)
+            continue
+        results.append({"device_instance": _client_instance_for({}, client_id), **outcome})
+    if failures:
+        message = "; ".join(str(err) for err in failures)
+        if all(isinstance(err, ServiceValidationError) for err in failures):
+            raise ServiceValidationError(message)
+        raise HomeAssistantError(message)
+    return {"devices": results}
 
 
 def async_setup_services(hass: HomeAssistant) -> None:
@@ -555,4 +662,18 @@ def async_setup_services(hass: HomeAssistant) -> None:
         SERVICE_WRITE_PROPERTY,
         _svc_write_property,
         schema=SERVICE_WRITE_PROPERTY_SCHEMA,
+    )
+
+    async def _svc_acknowledge_alarm(call: ServiceCall) -> ServiceResponse:
+        return await _async_acknowledge_alarms(hass, call)
+
+    # Acknowledgments are for administrators only (automations run without
+    # a user and are not affected).
+    async_register_admin_service(
+        hass,
+        DOMAIN,
+        SERVICE_ACKNOWLEDGE_ALARM,
+        _svc_acknowledge_alarm,
+        schema=SERVICE_ACKNOWLEDGE_ALARM_SCHEMA,
+        supports_response=SupportsResponse.OPTIONAL,
     )
