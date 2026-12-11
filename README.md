@@ -248,6 +248,65 @@ Every imported device has a **Refresh metadata** button
 *Configuration* on the device page) that reads them at once. If the device
 does not answer, pressing it shows an error.
 
+### Alarms
+
+The hub asks every imported device for its alarms with BACnet's
+GetEventInformation service: 10 seconds after its points were imported,
+then every 5 minutes, and 2 seconds after the `in_alarm` status flag of one
+of its points changed. The device lists every object whose event state is
+not `normal` or that waits for an acknowledgment, including objects that
+are not imported as points.
+
+Every imported device gets two entities:
+
+- **Alarm** (`binary_sensor.bacnet_doi_<device instance>_alarm`, device
+  class *problem*): on while an object of the device is not `normal`.
+- **Active alarms** (`sensor.bacnet_doi_<device instance>_active_alarms`,
+  diagnostic): the number of objects that are not `normal`. Its `alarms`
+  attribute lists up to 50 of them, active ones first and then by priority,
+  together with objects that returned to `normal` but wait for an
+  acknowledgment: object, entity ID and name of the imported point, event
+  state, unacknowledged transitions (`to-offnormal`, `to-fault`,
+  `to-normal`), time of the transition (in the device's local time) and its
+  priority. `unacknowledged` counts the objects that wait for an
+  acknowledgment. The list is not recorded in the history.
+
+Points whose `in_alarm` flag is set count as well, also on devices that do
+not offer GetEventInformation; they appear in the list with an empty event
+state. A device that rejects the service as unknown or denies it is not
+asked again until its firmware changes or it comes back after an outage. A
+query without answer is repeated after 5 minutes, then with a growing pause
+of up to 30 minutes; meanwhile changed `in_alarm` flags do not cause extra
+queries, and unanswered alarm queries do not turn the device's
+**Connection** entity off.
+
+When an object's event state or its unacknowledged transitions change, the
+hub fires the event `bacnet_hub_alarm`:
+
+```yaml
+event_type: bacnet_hub_alarm
+data:
+  device_id: 0f3c…               # Home Assistant device
+  device_instance: 1031010
+  object: binary-input,0
+  entity_id: binary_sensor.bacnet_doi_1031010_bi_0   # null if not imported
+  name: Pump fault
+  event_state: offnormal
+  previous_event_state: normal
+  unacknowledged: [to-offnormal]
+  time: "2026-12-11T10:01:00"
+  priority: 100
+```
+
+An object that is back to `normal` and needs no more acknowledgment fires
+a last event with `event_state: normal` and an empty `unacknowledged`.
+Alarms that are already active when Home Assistant starts fire no event;
+the first answer of every device after the start is the baseline.
+
+The hub does not register as a recipient of the devices' notification
+classes, so it sees alarms through these queries, not through event
+notifications.
+
 ### Requests and unreachable devices
 
 The hub sends at most 4 background requests (import, polling, COV
@@ -260,7 +319,9 @@ own transaction handling has tried four times (every 3 s). The hub then
 treats the device as silent for 30 seconds: background requests to it fail
 at once instead of waiting 12 s each, until any packet from the device
 arrives, for example its `I-Am`. Writes, releases and out-of-service changes
-are always sent.
+are always sent. An unanswered ReadPropertyMultiple or alarm query does not
+make the device silent: some devices ignore these services while they
+answer all others.
 
 Every device with imported points has a diagnostic **Connection** entity
 (`binary_sensor.bacnet_doi_<instance>_connection`). It turns off once the
@@ -371,6 +432,11 @@ integration.
   write the priority array itself, which BACnet defines as read-only.
 - **One write per command:** the hub never repeats a write (see above) and
   re-reads the point right after it.
+- **Acknowledging alarms:** `acknowledge_alarm` is for administrators and
+  automations only. It sends one AcknowledgeAlarm per transition and never
+  repeats it. Life-safety alarms (objects of type `life-safety-point` and
+  `life-safety-zone`, event state `life-safety-alarm`) are acknowledged at
+  the alarm system, never from Home Assistant.
 - **Relinquish default:** with this write target in the
   [point settings](#point-settings), the entity writes without a priority
   and changes the value the object falls back to. Many devices store
@@ -387,15 +453,16 @@ integration.
     `read_property` permission to read them. Naming an entity without that
     permission fails the call; such entities of a targeted device, area or
     label are left out.
-  - Addressing an object by `device` and `object`, `remove_missing_points`
-    and `reload` are for administrators only.
+  - Addressing an object by `device` and `object`, `acknowledge_alarm`,
+    `remove_missing_points` and `reload` are for administrators only.
   - Automations are not restricted. A script runs with the permissions of
     the user who started it.
   - Users of Home Assistant's standard *Users* group may control all
     entities; the entity checks matter for users with restricted
     permissions.
-- **Logging:** failed writes are logged as warnings with the object and the
-  device's reason; values and addresses appear on debug level only.
+- **Logging:** failed writes and acknowledgments are logged as warnings with
+  the object and the device's reason; values and addresses appear on debug
+  level only.
   Home Assistant keeps the calling user with every service call, so the
   logbook and the traces show who triggered a change.
 
@@ -507,6 +574,35 @@ Unlike `set_present_value`, this service does not use the configured write
 priority, and it writes exactly what it is given; use it with care on a
 running plant.
 
+### `bacnet_hub.acknowledge_alarm`
+
+Acknowledges alarms (administrators and automations only). Target imported
+points by entity, or give `device`, optionally with `object` (for example
+`binary-input,0`); a device without an object, or the device's **Alarm** or
+**Active alarms** entity as target, acknowledges all its alarms. The hub
+first reads the device's current alarms, because BACnet names the
+acknowledged transition by its timestamp, then sends one AcknowledgeAlarm
+per unacknowledged transition and reads the alarms again. Calls for the same
+device run one after the other, so no transition is sent twice. For an
+object that went back to normal before its acknowledgment, the hub names
+the off-normal state it saw last (for example `high-limit`), or `offnormal`
+if it never saw one.
+
+```yaml
+service: bacnet_hub.acknowledge_alarm
+data:
+  device: 0f3c…        # the device on its page in Home Assistant
+response_variable: result
+```
+
+The response lists per device the acknowledged transitions
+(`binary-input,0 to-offnormal`), the life-safety objects waiting for an
+acknowledgment that were skipped, and `complete: false` if the device
+listed more alarms than the hub reads (50 answers). Naming a life-safety
+object fails the call. An acknowledgment the
+device refuses or does not answer is reported as an error naming the object
+and transition; the others are still sent.
+
 ### `bacnet_hub.remove_missing_points`
 
 Removes the entities of points their controller no longer lists. A point is
@@ -563,8 +659,10 @@ to use in automations:
   `binary_sensor.bacnet_doi_<hub instance>_bv_<n>`.
 - Diagnostic entities of an imported device:
   `binary_sensor.bacnet_doi_<device instance>_connection`,
-  `sensor.bacnet_doi_<device instance>_cov_subscriptions` and
-  `sensor.bacnet_doi_<device instance>_polled_points`; its
+  `sensor.bacnet_doi_<device instance>_cov_subscriptions`,
+  `sensor.bacnet_doi_<device instance>_polled_points` and
+  `sensor.bacnet_doi_<device instance>_active_alarms`; its alarm entity:
+  `binary_sensor.bacnet_doi_<device instance>_alarm`; its
   **Refresh metadata** button:
   `button.bacnet_doi_<device instance>_refresh_metadata`.
 
@@ -577,7 +675,8 @@ The hub device and every discovered controller provide diagnostic sensors
 with the BACnet device properties (object name, description, model, firmware,
 vendor, system status) and the network settings (IP address, subnet mask, MAC
 address). Imported devices also have the **Connection** entity and the point
-counters described under [Requests and unreachable devices](#requests-and-unreachable-devices).
+counters described under [Requests and unreachable devices](#requests-and-unreachable-devices),
+and the [alarm entities](#alarms).
 
 **Download diagnostics** on the integration's page shows the network mode
 and, for a foreign device, the state of the registration (registered,
@@ -585,9 +684,11 @@ refused with result code, expired; counters, next attempt). It adds, per
 device, the size of its object list, the request queue (open and queued requests, silent state, counters), how the
 device is read (ReadPropertyMultiple in use, objects per request), the
 background reads (points, intervals, counters, declined COV subscriptions),
-the property subscriptions it declined and the metadata runs (runs, failed
+the property subscriptions it declined, the metadata runs (runs, failed
 runs, points changed by the last run, time since the last and until the next
-run); per point, the update mode (`cov` or `poll`), the poll interval, the
+run) and the alarm queries (service supported, queries, failed queries,
+whether the last answer was complete, active and unacknowledged alarms, time
+since the last and until the next query); per point, the update mode (`cov` or `poll`), the poll interval, the
 COV state and its point settings, if it has any. Devices are listed
 by instance number; the file contains no addresses.
 

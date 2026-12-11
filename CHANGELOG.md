@@ -97,6 +97,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   states move with the entity, history and statistics stay with the old ID.
   The diagnostics download shows the metadata runs per device and the
   settings per point.
+- Alarms of imported devices: the hub asks every device with
+  GetEventInformation for its objects that are not normal or wait for an
+  acknowledgment, every 5 minutes and 2 seconds after the `in_alarm` flag of
+  one of its points changed. Every device gets an **Alarm** entity (problem)
+  and a diagnostic **Active alarms** entity with the list of alarms as an
+  attribute that is not recorded; points whose `in_alarm` flag is set count
+  also on devices without the service. Changes fire the event
+  `bacnet_hub_alarm`, starting with the first answer after the start. A
+  device that rejects the service is not asked again until its firmware
+  changes or it comes back; unanswered queries are repeated with a growing
+  pause of up to 30 minutes and do not turn the **Connection** entity off.
+  The diagnostics download shows the alarm queries per device.
+- `bacnet_hub.acknowledge_alarm` acknowledges the alarms of points, of one
+  object of a device or of a whole device (also through the device's alarm
+  entity), one AcknowledgeAlarm per transition, never repeated. It is for
+  administrators and automations only; life-safety alarms are never
+  acknowledged from Home Assistant.
 
 ### Fixed
 
@@ -179,7 +196,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the earlier version shows the point on its default platform again, with
   its old entity ID, name and area; the entity on the chosen platform stays
   as "no longer provided" until `bacnet_hub.remove_missing_points` removes
-  it; the **Refresh metadata** button stays the same way until deleted. The
+  it; the **Refresh metadata** button and the **Alarm** and **Active
+  alarms** entities stay the same way until deleted. The
   point settings stay in the options and apply again after the next update.
   Resetting the platform before going back avoids this.
 - A foreign device registration set by hand in the config entry (`foreign`,
@@ -222,7 +240,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   after about 12 s, when bacpypes3 stops resending them, instead of after
   2.5 s or 10 s. The hub then treats the device as silent for 30 s: further
   background requests fail at once until any packet from the device
-  arrives. Writes, releases and out-of-service changes are always sent.
+  arrives. Writes, releases and out-of-service changes are always sent. An
+  unanswered ReadPropertyMultiple or alarm query does not count: some
+  devices ignore these services while they answer all others.
 - Writes from the BACnet side to Home Assistant are logged on debug level
   instead of info. Failed writes to a device are logged as warnings with
   the object and the device's reason, without values.
